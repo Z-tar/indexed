@@ -146,7 +146,13 @@ private enum ServiceMain {
         let vectorStorePath = argument("--vector-store", in: arguments)
             ?? ProcessInfo.processInfo.environment["INDEXED_VECTOR_STORE_PATH"]
             ?? NSString(string: "~/.local/share/indexed/data.sqlite").expandingTildeInPath
-        let vectorStore = try? NativeVectorStore(databaseURL: URL(fileURLWithPath: vectorStorePath))
+        let vectorStore: NativeVectorStore?
+        do {
+            vectorStore = try NativeVectorStore(databaseURL: URL(fileURLWithPath: vectorStorePath))
+        } catch {
+            fputs("[apple-embedding] WARNING: failed to open vector store at \(vectorStorePath): \(error)\n", stderr)
+            vectorStore = nil
+        }
         let router = try ServiceRouter(engine: engine, configuration: configuration, vectorStore: vectorStore)
         let server = LoopbackHTTPServer(router: router, configuration: configuration)
         try server.start()

@@ -814,23 +814,18 @@ public enum Qwen35Language {
                 let imageMask = inputIds .== MLXArray(config.imageTokenId)
                 let videoMask = inputIds .== MLXArray(config.videoTokenId)
                 let specialMask = imageMask .|| videoMask
-                let tokenCount = specialMask.sum().item(Int.self)
-                guard tokenCount == imageFeatures.dim(0) else {
+                // Gather only the sequence-level token indices (e.g. 2,254 bools instead of 4.6M expanded bools)
+                // and scatter entire hidden rows on GPU — 2,048x less CPU<->GPU traffic, bit-exact identical.
+                let maskFlat = specialMask.flattened().asArray(Bool.self)
+                let tokenIndices = maskFlat.enumerated().compactMap { $0.element ? Int32($0.offset) : nil }
+                guard tokenIndices.count == imageFeatures.dim(0) else {
                     throw Qwen35VLError.featureTokenMismatch(
-                        expected: tokenCount, actual: imageFeatures.dim(0))
+                        expected: tokenIndices.count, actual: imageFeatures.dim(0))
                 }
-                let expandedMask = broadcast(
-                    specialMask[0..., 0..., .newAxis], to: embeddings.shape)
-                let flatMask = expandedMask.flattened().asArray(Bool.self)
-                let indices = flatMask.enumerated().compactMap { $0.element ? UInt32($0.offset) : nil }
-                let flattenedFeatures = imageFeatures.flattened()
-                guard indices.count == flattenedFeatures.size else {
-                    throw Qwen35VLError.featureTokenMismatch(
-                        expected: tokenCount, actual: imageFeatures.dim(0))
-                }
-                var flattened = embeddings.flattened()
-                flattened[MLXArray(indices)] = flattenedFeatures
-                embeddings = flattened.reshaped(embeddings.shape)
+                let hiddenSize = embeddings.dim(-1)
+                let flatEmbeds = embeddings.reshaped(-1, hiddenSize)
+                flatEmbeds[MLXArray(tokenIndices), 0...] = imageFeatures
+                embeddings = flatEmbeds.reshaped(embeddings.shape)
             }
             let (positionIds, _) = Qwen3VLLanguage.getRopeIndex(
                 inputIds: inputIds,

@@ -161,10 +161,16 @@ public protocol EmbeddingEngine: AnyObject, Sendable {
     var maxConcurrentRequests: Int { get }
     func embed(messages: [JSONValue], dimension: Int, cancellation: CancellationToken) throws
         -> EmbeddingResult
+    func embedTextBatch(messagesList: [[JSONValue]], dimension: Int, cancellation: CancellationToken) throws
+        -> [EmbeddingResult]
 }
 
 public extension EmbeddingEngine {
     var maxConcurrentRequests: Int { 1 }
+    func embedTextBatch(messagesList: [[JSONValue]], dimension: Int, cancellation: CancellationToken) throws
+        -> [EmbeddingResult] {
+        try messagesList.map { try embed(messages: $0, dimension: dimension, cancellation: cancellation) }
+    }
 }
 
 public final class CancellationToken: @unchecked Sendable {

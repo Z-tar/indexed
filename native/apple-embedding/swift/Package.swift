@@ -47,6 +47,7 @@ let package = Package(
                 .linkedFramework("CoreML"),
                 .linkedFramework("CryptoKit"),
                 .linkedFramework("Accelerate"),
+                .linkedFramework("Vision"),
                 .linkedLibrary("sqlite3"),
             ]
         ),

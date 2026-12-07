@@ -65,6 +65,13 @@ public final class MLXWeMMEngine: EmbeddingEngine, @unchecked Sendable {
     private let privateMLPContext: PrivateMLPContext?
     private let pipeline: InferencePipeline
     private let normalizationTable: [Float]
+    private let visionBufferLock = NSLock()
+    private var reusableVisionInput: (rows: Int, array: MLMultiArray)?
+    private var reusableVisionBatchInputs: (rows: Int, arrays: [MLMultiArray])?
+    private let visionCacheLock = NSLock()
+    private var visionFeatureCache: [UInt64: VisionFeatures] = [:]
+    private var visionFeatureOrder: [UInt64] = []
+    private let maxVisionCacheEntries = 64
     public var maxConcurrentRequests: Int { pipeline.admission.capacity }
 
     public var metadata: EngineMetadata {
@@ -354,6 +361,85 @@ public final class MLXWeMMEngine: EmbeddingEngine, @unchecked Sendable {
         return engine
     }
 
+    public func embedTextBatch(
+        messagesList: [[JSONValue]], dimension: Int, cancellation: CancellationToken
+    ) throws -> [EmbeddingResult] {
+        guard messagesList.count > 1, languageComputeTarget == .gpu else {
+            return try messagesList.map { try embed(messages: $0, dimension: dimension, cancellation: cancellation) }
+        }
+        let totalStarted = ContinuousClock.now
+        var allTokenIDs: [[Int]] = []
+        allTokenIDs.reserveCapacity(messagesList.count)
+        for messages in messagesList {
+            try cancellation.check()
+            let parsed = try WeMMPrompt.parse(messages)
+            guard parsed.imageData == nil, parsed.videoData == nil, parsed.videoFrames == nil else {
+                return try messagesList.map { try embed(messages: $0, dimension: dimension, cancellation: cancellation) }
+            }
+            let ids = tokenizer.encode(text: parsed.prompt, addSpecialTokens: false)
+            guard !ids.isEmpty, ids.count <= 8192, ids.last == modelPackage.manifest.embeddingTokenID else {
+                return try messagesList.map { try embed(messages: $0, dimension: dimension, cancellation: cancellation) }
+            }
+            allTokenIDs.append(ids)
+        }
+        let preprocessMS = milliseconds(totalStarted.duration(to: .now))
+        let maxLen = allTokenIDs.map(\.count).max() ?? 0
+        var flatIDs = [Int32](repeating: 0, count: allTokenIDs.count * maxLen)
+        for (b, ids) in allTokenIDs.enumerated() {
+            let base = b * maxLen
+            for (t, tok) in ids.enumerated() {
+                flatIDs[base + t] = Int32(tok)
+            }
+        }
+        return try pipeline.admission.withPermit(cancellation: cancellation) {
+            try pipeline.withStage(.language, cancellation: cancellation) {
+                let runBatch: () throws -> [EmbeddingResult] = {
+                    let languageStarted = ContinuousClock.now
+                    let inputIDs = MLXArray(flatIDs).reshaped(allTokenIDs.count, maxLen)
+                    self.privateMLPContext?.recurrenceAllowed = false
+                    let prepared = try self.languageModel.prepareEmbeddingInputs(
+                        inputIds: inputIDs,
+                        imageFeatures: nil,
+                        imageGridTHW: nil,
+                        videoGridTHW: nil
+                    )
+                    let hidden = self.languageModel.embeddingHiddenStates(
+                        inputIds: inputIDs,
+                        hiddenStates: prepared.embeddings,
+                        positionIds: prepared.positionIds,
+                        startLayer: 0
+                    )
+                    var vectors: [MLXArray] = []
+                    vectors.reserveCapacity(allTokenIDs.count)
+                    for (b, ids) in allTokenIDs.enumerated() {
+                        let raw = hidden[b, ids.count - 1, 0 ..< dimension].asType(.float32)
+                        let mag = sqrt((raw * raw).sum())
+                        vectors.append(raw / mag)
+                    }
+                    eval(vectors)
+                    let languageMS = milliseconds(languageStarted.duration(to: .now))
+                    let totalMS = milliseconds(totalStarted.duration(to: .now))
+                    return zip(vectors, allTokenIDs).map { (vec, ids) in
+                        EmbeddingResult(
+                            vector: vec.asArray(Float.self),
+                            timingsMS: [
+                                "preprocess": preprocessMS,
+                                "vision": 0,
+                                "language": languageMS,
+                                "total": totalMS,
+                                "batched_count": Double(allTokenIDs.count),
+                            ],
+                            modality: "text",
+                            promptTokens: ids.count
+                        )
+                    }
+                }
+                if let privateMLPContext { return try privateMLPContext.withRequest(cancellation, runBatch) }
+                return try runBatch()
+            }
+        }
+    }
+
     public func embed(
         messages: [JSONValue], dimension: Int, cancellation: CancellationToken
     ) throws -> EmbeddingResult {
@@ -466,11 +552,7 @@ public final class MLXWeMMEngine: EmbeddingEngine, @unchecked Sendable {
         var featureParts: [VisionFeatures] = []
         if !visualPatches.isEmpty {
             let visionStarted = ContinuousClock.now
-            featureParts.reserveCapacity(visualPatches.count)
-            for patches in visualPatches {
-                try cancellation.check()
-                featureParts.append(try predictVision(patches, cancellation: cancellation))
-            }
+            featureParts = try predictVisionBatch(visualPatches, cancellation: cancellation)
             visionMS = milliseconds(visionStarted.duration(to: .now))
         }
 
@@ -691,15 +773,22 @@ public final class MLXWeMMEngine: EmbeddingEngine, @unchecked Sendable {
         guard inputs.count <= 64 else {
             throw ServiceError.invalidRequest("视频帧包最多支持 64 帧", status: 413)
         }
+        var frameTimes: [Double] = []
+        frameTimes.reserveCapacity(inputs.count + 1)
+        for (index, input) in inputs.enumerated() {
+            try cancellation.check()
+            guard input.timestamp.isFinite, input.timestamp >= 0,
+                  index == 0 || input.timestamp >= inputs[index - 1].timestamp else {
+                throw ServiceError.invalidRequest("视频帧时间戳必须递增且不能为负数")
+            }
+            frameTimes.append(input.timestamp)
+        }
+
         let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
         let side = modelPackage.manifest.vision.imageSize
-        struct RawFrame: Sendable {
-            let rgba: [UInt8]
-            let width: Int
-            let height: Int
-        }
-        final class ConcurrentBuffer: @unchecked Sendable {
+        final class ConcurrentFrameResult: @unchecked Sendable {
             var items: [[Float]]
+            var firstError: Error?
             private let lock = NSLock()
             init(count: Int) {
                 self.items = Array(repeating: [], count: count)
@@ -709,34 +798,46 @@ public final class MLXWeMMEngine: EmbeddingEngine, @unchecked Sendable {
                 items[index] = value
                 lock.unlock()
             }
-        }
-        var rawFrames: [RawFrame] = []
-        var frameTimes: [Double] = []
-        rawFrames.reserveCapacity(inputs.count + 1)
-        frameTimes.reserveCapacity(inputs.count + 1)
-        for (index, input) in inputs.enumerated() {
-            try cancellation.check()
-            guard input.timestamp.isFinite, input.timestamp >= 0,
-                  index == 0 || input.timestamp >= inputs[index - 1].timestamp else {
-                throw ServiceError.invalidRequest("视频帧时间戳必须递增且不能为负数")
+            func recordError(_ error: Error) {
+                lock.lock()
+                if firstError == nil { firstError = error }
+                lock.unlock()
             }
+            var hasError: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return firstError != nil
+            }
+        }
+
+        let frameResult = ConcurrentFrameResult(count: inputs.count)
+        let normTable = normalizationTable
+        let context = imageContext
+
+        // Stream decode -> render -> PillowBicubic resize -> normalize per frame in parallel,
+        // dropping each full-resolution RGBA buffer immediately instead of buffering 64 frames (~530 MB) in RAM.
+        DispatchQueue.concurrentPerform(iterations: inputs.count) { i in
+            if cancellation.isCancelled || frameResult.hasError { return }
+            let input = inputs[i]
             guard let image = CIImage(
                 data: input.data,
                 options: [.applyOrientationProperty: true, .colorSpace: sRGB]
             ), image.extent.width.isFinite, image.extent.height.isFinite,
                image.extent.width > 0, image.extent.height > 0 else {
-                throw ServiceError.invalidRequest("视频第 \(index + 1) 帧无法解码")
+                frameResult.recordError(ServiceError.invalidRequest("视频第 \(i + 1) 帧无法解码"))
+                return
             }
             let sourceWidth = Int(image.extent.width.rounded())
             let sourceHeight = Int(image.extent.height.rounded())
             guard sourceWidth > 0, sourceHeight > 0,
                   sourceWidth <= 16_384, sourceHeight <= 16_384,
                   sourceWidth * sourceHeight <= 100_000_000 else {
-                throw ServiceError.invalidRequest("图片像素尺寸超出安全限制", status: 413)
+                frameResult.recordError(ServiceError.invalidRequest("图片像素尺寸超出安全限制", status: 413))
+                return
             }
             var sourceRGBA = [UInt8](repeating: 0, count: sourceWidth * sourceHeight * 4)
             sourceRGBA.withUnsafeMutableBytes { buffer in
-                imageContext.render(
+                context.render(
                     image,
                     toBitmap: buffer.baseAddress!,
                     rowBytes: sourceWidth * 4,
@@ -745,25 +846,19 @@ public final class MLXWeMMEngine: EmbeddingEngine, @unchecked Sendable {
                     colorSpace: sRGB
                 )
             }
-            rawFrames.append(RawFrame(rgba: sourceRGBA, width: sourceWidth, height: sourceHeight))
-            frameTimes.append(input.timestamp)
-        }
-        try cancellation.check()
-        let frozenRaw = rawFrames
-        let buffer = ConcurrentBuffer(count: frozenRaw.count)
-        let normTable = normalizationTable
-        DispatchQueue.concurrentPerform(iterations: frozenRaw.count) { i in
-            let raw = frozenRaw[i]
-            let rgba = PillowBicubic.resizeRGBA(
-                raw.rgba,
-                width: raw.width,
-                height: raw.height,
+            frameResult.set(i, PillowBicubic.resizeNormalizedCHW(
+                sourceRGBA,
+                width: sourceWidth,
+                height: sourceHeight,
                 to: side,
-                side
-            )
-            buffer.set(i, VisionPatches.normalizedCHW(rgba, side: side, table: normTable))
+                table: normTable
+            ))
         }
-        var frames = buffer.items
+
+        try cancellation.check()
+        if let err = frameResult.firstError { throw err }
+
+        var frames = frameResult.items
         if frames.count == 1 {
             frames.append(frames[0])
             frameTimes.append(frameTimes[0])
@@ -771,17 +866,74 @@ public final class MLXWeMMEngine: EmbeddingEngine, @unchecked Sendable {
             frames.removeLast()
             frameTimes.removeLast()
         }
-        var patches: [VisionPatches] = []
-        var timestamps: [Double] = []
-        patches.reserveCapacity(frames.count / 2)
-        timestamps.reserveCapacity(frames.count / 2)
-        for index in stride(from: 0, to: frames.count, by: 2) {
-            try cancellation.check()
-            patches.append(temporalPairPatches(first: frames[index], second: frames[index + 1]))
-            timestamps.append((frameTimes[index] + frameTimes[index + 1]) / 2.0)
+
+        let rawPairCount = frames.count / 2
+        let disableDedup = ProcessInfo.processInfo.environment["INDEXED_DISABLE_FRAME_DEDUP"] == "1"
+        var keptPairs: [Int] = []
+        keptPairs.reserveCapacity(rawPairCount)
+        if disableDedup || rawPairCount <= 2 {
+            keptPairs = Array(0..<rawPairCount)
+        } else {
+            keptPairs.append(0)
+            var lastKept = 0
+            let strideStep = 64
+            for p in 1..<rawPairCount {
+                let isLast = (p == rawPairCount - 1)
+                let threshold: Float = isLast ? 0.012 : 0.018
+                let diff = Self.fastFrameL1Diff(frames[lastKept * 2], frames[p * 2], stride: strideStep)
+                if diff >= threshold {
+                    keptPairs.append(p)
+                    lastKept = p
+                }
+            }
         }
+
+        let pairCount = keptPairs.count
+        var timestamps: [Double] = []
+        timestamps.reserveCapacity(pairCount)
+        for p in keptPairs {
+            timestamps.append((frameTimes[p * 2] + frameTimes[p * 2 + 1]) / 2.0)
+        }
+
+        let frozenFrames = frames
+        let frozenKept = keptPairs
+        final class ConcurrentPatches: @unchecked Sendable {
+            var items: [VisionPatches?]
+            private let lock = NSLock()
+            init(count: Int) { self.items = Array(repeating: nil, count: count) }
+            func set(_ index: Int, _ value: VisionPatches) {
+                lock.lock(); items[index] = value; lock.unlock()
+            }
+        }
+        let patchResult = ConcurrentPatches(count: pairCount)
+        DispatchQueue.concurrentPerform(iterations: pairCount) { idx in
+            if cancellation.isCancelled { return }
+            let p = frozenKept[idx]
+            patchResult.set(idx, VisionPatches.pair(frozenFrames[p * 2], frozenFrames[p * 2 + 1], side: side))
+        }
+        try cancellation.check()
+        let patches = patchResult.items.compactMap { $0 }
         if let first = patches.first { debugPatchesIfRequested(first) }
-        return (patches, THW(frames.count / 2, 28, 28), frames.count, timestamps)
+        return (patches, THW(pairCount, 28, 28), pairCount * 2, timestamps)
+    }
+
+    private static func fastFrameL1Diff(_ a: [Float], _ b: [Float], stride step: Int) -> Float {
+        let count = min(a.count, b.count)
+        guard count > 0 else { return 1.0 }
+        var sum: Float = 0
+        var samples = 0
+        a.withUnsafeBufferPointer { aBuf in
+            b.withUnsafeBufferPointer { bBuf in
+                guard let ap = aBuf.baseAddress, let bp = bBuf.baseAddress else { return }
+                var idx = 0
+                while idx < count {
+                    sum += abs(ap[idx] - bp[idx])
+                    samples += 1
+                    idx += step
+                }
+            }
+        }
+        return samples > 0 ? (sum / Float(samples)) : 1.0
     }
 
     private func normalizedRGB(_ image: CIImage, colorSpace sRGB: CGColorSpace) throws -> [Float] {
@@ -804,15 +956,13 @@ public final class MLXWeMMEngine: EmbeddingEngine, @unchecked Sendable {
                 colorSpace: sRGB
             )
         }
-        let rgba = PillowBicubic.resizeRGBA(
+        return PillowBicubic.resizeNormalizedCHW(
             sourceRGBA,
             width: sourceWidth,
             height: sourceHeight,
             to: side,
-            side
+            table: normalizationTable
         )
-
-        return VisionPatches.normalizedCHW(rgba, side: side, table: normalizationTable)
     }
 
     private func temporalPairPatches(first: [Float], second: [Float]) -> VisionPatches {
@@ -825,26 +975,21 @@ public final class MLXWeMMEngine: EmbeddingEngine, @unchecked Sendable {
         }
     }
 
-    private func predictVision(_ patches: VisionPatches, cancellation: CancellationToken) throws -> VisionFeatures {
-        let values = patches.values
-        let input = try MLMultiArray(
-            shape: [patches.rows, VisionPatches.columns].map(NSNumber.init),
+    private func borrowVisionInputArray(rows: Int) throws -> MLMultiArray {
+        visionBufferLock.lock()
+        defer { visionBufferLock.unlock() }
+        if let cached = reusableVisionInput, cached.rows == rows {
+            return cached.array
+        }
+        let array = try MLMultiArray(
+            shape: [rows, VisionPatches.columns].map(NSNumber.init),
             dataType: .float32
         )
-        values.withUnsafeBufferPointer { source in
-            input.dataPointer.copyMemory(
-                from: source.baseAddress!,
-                byteCount: values.count * MemoryLayout<Float>.size
-            )
-        }
-        let provider = try MLDictionaryFeatureProvider(dictionary: ["patches": input])
-        let prediction: any MLFeatureProvider
-        if privateMLPContext != nil {
-            prediction = try pipeline.ane.withPermit(cancellation: cancellation) {
-                try visionModel.prediction(from: provider)
-            }
-        } else { prediction = try visionModel.prediction(from: provider) }
-        try cancellation.check()
+        reusableVisionInput = (rows, array)
+        return array
+    }
+
+    private func extractVisionFeatures(from prediction: any MLFeatureProvider) throws -> VisionFeatures {
         guard let output = prediction.featureValue(for: "image_embeds")?.multiArrayValue else {
             throw ServiceError.internalFailure("Core ML 视觉模型没有返回 image_embeds")
         }
@@ -859,6 +1004,157 @@ public final class MLXWeMMEngine: EmbeddingEngine, @unchecked Sendable {
         )
         let shape = output.shape.map(\.intValue)
         return VisionFeatures(values: outputValues, shape: shape)
+    }
+
+    private static func patchesFingerprint(_ patches: VisionPatches) -> UInt64 {
+        var hash: UInt64 = 14695981039346656037
+        hash ^= UInt64(bitPattern: Int64(patches.rows))
+        hash &*= 1099511628211
+        patches.values.withUnsafeBufferPointer { buf in
+            guard let ptr = buf.baseAddress else { return }
+            let count = buf.count
+            var i = 0
+            while i < count {
+                hash ^= UInt64(ptr[i].bitPattern)
+                hash &*= 1099511628211
+                i += 16
+            }
+        }
+        return hash
+    }
+
+    private func cachedVisionFeatures(for hash: UInt64) -> VisionFeatures? {
+        visionCacheLock.withLock { visionFeatureCache[hash] }
+    }
+
+    private func storeVisionFeatures(_ features: VisionFeatures, for hash: UInt64) {
+        visionCacheLock.withLock {
+            if visionFeatureCache[hash] == nil {
+                visionFeatureOrder.append(hash)
+                if visionFeatureOrder.count > maxVisionCacheEntries {
+                    let evicted = visionFeatureOrder.removeFirst()
+                    visionFeatureCache.removeValue(forKey: evicted)
+                }
+            }
+            visionFeatureCache[hash] = features
+        }
+    }
+
+    private func borrowVisionBatchArrays(rows: Int, count: Int) throws -> [MLMultiArray] {
+        visionBufferLock.lock()
+        defer { visionBufferLock.unlock() }
+        if let cached = reusableVisionBatchInputs, cached.rows == rows, cached.arrays.count >= count {
+            return Array(cached.arrays.prefix(count))
+        }
+        var arrays: [MLMultiArray] = []
+        arrays.reserveCapacity(count)
+        for _ in 0..<count {
+            arrays.append(try MLMultiArray(
+                shape: [rows, VisionPatches.columns].map(NSNumber.init),
+                dataType: .float32
+            ))
+        }
+        reusableVisionBatchInputs = (rows, arrays)
+        return arrays
+    }
+
+    private func predictVisionBatch(_ patchesList: [VisionPatches], cancellation: CancellationToken) throws -> [VisionFeatures] {
+        if patchesList.count == 1 {
+            return [try predictVision(patchesList[0], cancellation: cancellation)]
+        }
+        var results: [VisionFeatures?] = Array(repeating: nil, count: patchesList.count)
+        var misses: [(index: Int, hash: UInt64, patches: VisionPatches)] = []
+        misses.reserveCapacity(patchesList.count)
+        for (idx, patches) in patchesList.enumerated() {
+            let h = Self.patchesFingerprint(patches)
+            if let hit = cachedVisionFeatures(for: h) {
+                results[idx] = hit
+            } else {
+                misses.append((idx, h, patches))
+            }
+        }
+        if misses.isEmpty {
+            return results.compactMap { $0 }
+        }
+        if misses.count == 1 {
+            let m = misses[0]
+            let feat = try predictVision(m.patches, cancellation: cancellation)
+            results[m.index] = feat
+            return results.compactMap { $0 }
+        }
+        let batchSize = 4
+        for start in stride(from: 0, to: misses.count, by: batchSize) {
+            try cancellation.check()
+            let end = min(start + batchSize, misses.count)
+            let chunkCount = end - start
+            let firstRows = misses[start].patches.rows
+            let sameShape = (start..<end).allSatisfy { misses[$0].patches.rows == firstRows }
+            let pooledArrays: [MLMultiArray]? = sameShape ? (try borrowVisionBatchArrays(rows: firstRows, count: chunkCount)) : nil
+            var providers: [MLFeatureProvider] = []
+            providers.reserveCapacity(chunkCount)
+            for offset in 0..<chunkCount {
+                let patches = misses[start + offset].patches
+                let input: MLMultiArray
+                if let pooled = pooledArrays {
+                    input = pooled[offset]
+                } else {
+                    input = try MLMultiArray(
+                        shape: [patches.rows, VisionPatches.columns].map(NSNumber.init),
+                        dataType: .float32
+                    )
+                }
+                patches.values.withUnsafeBufferPointer { source in
+                    input.dataPointer.copyMemory(
+                        from: source.baseAddress!,
+                        byteCount: patches.values.count * MemoryLayout<Float>.size
+                    )
+                }
+                providers.append(try MLDictionaryFeatureProvider(dictionary: ["patches": input]))
+            }
+            let batchProvider = MLArrayBatchProvider(array: providers)
+            let batchOutput: any MLBatchProvider
+            if privateMLPContext != nil {
+                batchOutput = try pipeline.ane.withPermit(cancellation: cancellation) {
+                    try visionModel.predictions(fromBatch: batchProvider)
+                }
+            } else {
+                batchOutput = try visionModel.predictions(fromBatch: batchProvider)
+            }
+            try cancellation.check()
+            for j in 0..<batchOutput.count {
+                let feat = try extractVisionFeatures(from: batchOutput.features(at: j))
+                let miss = misses[start + j]
+                storeVisionFeatures(feat, for: miss.hash)
+                results[miss.index] = feat
+            }
+        }
+        return results.compactMap { $0 }
+    }
+
+    private func predictVision(_ patches: VisionPatches, cancellation: CancellationToken) throws -> VisionFeatures {
+        let hash = Self.patchesFingerprint(patches)
+        if let hit = cachedVisionFeatures(for: hash) {
+            return hit
+        }
+        let values = patches.values
+        let input = try borrowVisionInputArray(rows: patches.rows)
+        values.withUnsafeBufferPointer { source in
+            input.dataPointer.copyMemory(
+                from: source.baseAddress!,
+                byteCount: values.count * MemoryLayout<Float>.size
+            )
+        }
+        let provider = try MLDictionaryFeatureProvider(dictionary: ["patches": input])
+        let prediction: any MLFeatureProvider
+        if privateMLPContext != nil {
+            prediction = try pipeline.ane.withPermit(cancellation: cancellation) {
+                try visionModel.prediction(from: provider)
+            }
+        } else { prediction = try visionModel.prediction(from: provider) }
+        try cancellation.check()
+        let feat = try extractVisionFeatures(from: prediction)
+        storeVisionFeatures(feat, for: hash)
+        return feat
     }
 }
 

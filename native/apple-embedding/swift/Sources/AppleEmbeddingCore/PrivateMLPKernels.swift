@@ -85,6 +85,74 @@ public enum PrivateMLPKernels {
         """
     )
 
+    /// Fused ANE SwiGLU merge kernel: ANE already computed `silu(gate) * up` on-chip
+    /// into `[aneHidden, aneM]` (50% less DRAM traffic), so GPU only copies the ANE half
+    /// and computes SwiGLU for the GPU suffix half.
+    static let mergeFusedSplit = MLXFast.metalKernel(
+        name: "indexed_private_ane_merge_fused_swiglu_split_v1",
+        inputNames: ["ane", "gpu_gate", "gpu_up", "M", "aneM", "A", "G"], outputNames: ["out"],
+        source: """
+        uint n = thread_position_in_grid.x;
+        uint m = thread_position_in_grid.y;
+        if (m >= uint(M) || n >= uint(A + G)) return;
+        if (n < uint(A)) {
+            out[m * (A + G) + n] = T(ane[n * uint(aneM) + m]);
+        } else {
+            uint suffix = n - A;
+            uint base = m * uint(G) + suffix;
+            float gate = float(gpu_gate[base]);
+            float up = float(gpu_up[base]);
+            out[m * (A + G) + n] = T(gate * up / (1.0f + exp(-gate)));
+        }
+        """
+    )
+
+    /// 3-in-1 ANE+GPU sum kernel: ANE already computed `down_ane(silu(gate_ane) * up_ane)`
+    /// into `[hiddenDim, aneM]` (channel-major FP16), and GPU computed `down_gpu(silu(gate_gpu) * up_gpu)`
+    /// into `[1, M, hiddenDim]`. Final MLP output is simply their elementwise sum.
+    static let addTransposedANE = MLXFast.metalKernel(
+        name: "indexed_private_ane_add_down_v1",
+        inputNames: ["ane", "gpu_down", "M", "aneM", "D"], outputNames: ["out"],
+        source: """
+        uint d = thread_position_in_grid.x;
+        uint m = thread_position_in_grid.y;
+        if (m >= uint(M) || d >= uint(D)) return;
+        float a = float(ane[d * uint(aneM) + m]);
+        float g = float(gpu_down[m * uint(D) + d]);
+        out[m * uint(D) + d] = T(a + g);
+        """
+    )
+
+    static func addDown(_ ane: MLXArray, gpuDown: MLXArray, validRows: Int, aneRows: Int, hiddenDim: Int) -> MLXArray {
+        addTransposedANE([ane, gpuDown, Int32(validRows), Int32(aneRows), Int32(hiddenDim)],
+            template: [("T", gpuDown.dtype)], grid: (hiddenDim, validRows, 1),
+            threadGroup: (32, 8, 1), outputShapes: [[1, validRows, hiddenDim]], outputDTypes: [gpuDown.dtype])[0]
+    }
+
+    /// Single-pass fused GPU SwiGLU kernel: replaces 7 separate MLX elementwise ops
+    /// (cast, cast, neg, exp, add, mul, div, cast) with 1 Metal dispatch per layer (168 fewer dispatches/pass).
+    static let gpuSwiGLUKernel = MLXFast.metalKernel(
+        name: "indexed_private_gpu_swiglu_v1",
+        inputNames: ["gate", "up", "N"], outputNames: ["out"],
+        source: """
+        uint i = thread_position_in_grid.x;
+        if (i >= uint(N)) return;
+        float g = float(gate[i]);
+        float u = float(up[i]);
+        out[i] = T(g * u / (1.0f + exp(-g)));
+        """
+    )
+
+    static func swigluSplit(_ gpuGate: MLXArray, _ gpuUp: MLXArray, rows: Int, gpuHidden: Int) -> MLXArray {
+        let total = rows * gpuHidden
+        return gpuSwiGLUKernel([gpuGate, gpuUp, Int32(total)],
+            template: [("T", gpuGate.dtype)],
+            grid: (total, 1, 1),
+            threadGroup: (256, 1, 1),
+            outputShapes: [[1, rows, gpuHidden]],
+            outputDTypes: [gpuGate.dtype])[0]
+    }
+
     static func activation(_ ane: MLXArray, gpu: MLXArray, rows: Int, aneHidden: Int, gpuHidden: Int) -> MLXArray {
         merge([ane, gpu, Int32(rows), Int32(aneHidden), Int32(gpuHidden)],
             template: [("T", gpu.dtype)], grid: (aneHidden + gpuHidden, rows, 1),
@@ -92,8 +160,10 @@ public enum PrivateMLPKernels {
     }
 
     static func activation(_ ane: MLXArray, gpuGate: MLXArray, gpuUp: MLXArray,
-                           validRows: Int, aneRows: Int, aneHidden: Int, gpuHidden: Int) -> MLXArray {
-        mergeSplit([ane, gpuGate, gpuUp, Int32(validRows), Int32(aneRows), Int32(aneHidden), Int32(gpuHidden)],
+                           validRows: Int, aneRows: Int, aneHidden: Int, gpuHidden: Int,
+                           anePreActivated: Bool = false) -> MLXArray {
+        let kernel = anePreActivated ? mergeFusedSplit : mergeSplit
+        return kernel([ane, gpuGate, gpuUp, Int32(validRows), Int32(aneRows), Int32(aneHidden), Int32(gpuHidden)],
             template: [("T", gpuGate.dtype)], grid: (aneHidden + gpuHidden, validRows, 1),
             threadGroup: (32, 8, 1), outputShapes: [[1, validRows, aneHidden + gpuHidden]], outputDTypes: [gpuGate.dtype])[0]
     }

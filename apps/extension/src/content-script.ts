@@ -532,11 +532,19 @@ import { PRODUCT_DEFAULTS, SEGMENT_SCHEMAS } from "@indexed/contracts";
     canvas.height = height;
     const context = canvas.getContext("2d", { alpha: false });
     if (!context) throw new Error("当前浏览器无法创建视频抽帧画布");
+    const diffCanvas = document.createElement("canvas");
+    diffCanvas.width = 16;
+    diffCanvas.height = 16;
+    const diffContext = diffCanvas.getContext("2d", { alpha: false, willReadFrequently: true });
     const segment = {
       metadata,
       segmentIndex,
       canvas,
       context,
+      diffCanvas,
+      diffContext,
+      lastDiffPixels: null,
+      lastCapturedVideoTime: -Infinity,
       frames: [],
       stream: null,
       recorder: null,
@@ -593,20 +601,61 @@ import { PRODUCT_DEFAULTS, SEGMENT_SCHEMAS } from "@indexed/contracts";
   function drawFrame(segment, video) {
     const currentTime = Number(video.currentTime || 0);
     if (currentTime - segment.lastDrawVideoTime < 1 / captureFps() - 0.03) return;
-    segment.context.drawImage(video, 0, 0, segment.width, segment.height);
-    if (runtime.framePackets) {
+    segment.lastDrawVideoTime = currentTime;
+    segment.lastVideoTime = currentTime;
+    runtime.watchedSegments.add(segment.segmentIndex);
+
+    // 16x16 pixel pre-filter: skip static frames before expensive JPEG encoding & IPC
+    // while guaranteeing a keyframe heartbeat at least every 5.0s so subtle edits are never missed.
+    let shouldEncodeFrame = true;
+    if (runtime.framePackets && segment.diffContext && segment.frames.length > 0 && (currentTime - segment.lastCapturedVideoTime) < 5.0) {
+      segment.diffContext.drawImage(video, 0, 0, 16, 16);
+      const data = segment.diffContext.getImageData(0, 0, 16, 16).data;
+      if (segment.lastDiffPixels && segment.lastDiffPixels.length === data.length) {
+        let sum = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          sum += Math.abs(data[i] - segment.lastDiffPixels[i])
+            + Math.abs(data[i + 1] - segment.lastDiffPixels[i + 1])
+            + Math.abs(data[i + 2] - segment.lastDiffPixels[i + 2]);
+        }
+        const meanDiff = sum / (256 * 3 * 255);
+        if (meanDiff < 0.008) {
+          shouldEncodeFrame = false;
+        }
+      }
+      if (shouldEncodeFrame) {
+        segment.lastDiffPixels = new Uint8ClampedArray(data);
+      }
+    } else if (runtime.framePackets && segment.diffContext) {
+      segment.diffContext.drawImage(video, 0, 0, 16, 16);
+      segment.lastDiffPixels = new Uint8ClampedArray(segment.diffContext.getImageData(0, 0, 16, 16).data);
+    }
+
+    if (shouldEncodeFrame || !runtime.framePackets || !segment.previewBase64) {
+      segment.context.drawImage(video, 0, 0, segment.width, segment.height);
+    }
+    if (runtime.framePackets && shouldEncodeFrame) {
       segment.frames.push({
         imageBase64: segment.canvas.toDataURL("image/jpeg", 0.72).split(",", 2)[1] || "",
         mimeType: "image/jpeg",
         timestamp: Math.max(0, currentTime - segment.segmentIndex * SEGMENT_SECONDS),
       });
+      segment.lastCapturedVideoTime = currentTime;
     }
     segment.frameCount += 1;
-    runtime.watchedSegments.add(segment.segmentIndex);
-    segment.lastDrawVideoTime = currentTime;
-    segment.lastVideoTime = currentTime;
     if (!segment.previewBase64 && currentTime >= segment.segmentIndex * SEGMENT_SECONDS + 4) {
-      segment.previewBase64 = segment.canvas.toDataURL("image/jpeg", 0.8).split(",", 2)[1] || "";
+      const thumbW = Math.min(320, segment.width);
+      const thumbH = Math.max(1, Math.round(segment.height * (thumbW / Math.max(1, segment.width))));
+      const thumbCanvas = document.createElement("canvas");
+      thumbCanvas.width = thumbW;
+      thumbCanvas.height = thumbH;
+      const tCtx = thumbCanvas.getContext("2d", { alpha: false });
+      if (tCtx) {
+        tCtx.drawImage(segment.canvas, 0, 0, thumbW, thumbH);
+        segment.previewBase64 = thumbCanvas.toDataURL("image/jpeg", 0.68).split(",", 2)[1] || "";
+      } else {
+        segment.previewBase64 = segment.canvas.toDataURL("image/jpeg", 0.68).split(",", 2)[1] || "";
+      }
     }
   }
 

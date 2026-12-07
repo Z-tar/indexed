@@ -36,7 +36,46 @@ This fork is deeply optimized and stress-tested on **Apple Silicon M3 series** (
 
 </details>
 
-### 📊 性能实测基准对照 / Benchmark Comparison (v0.14.8 vs v0.15.0)
+### 📊 性能实测基准对照 / Benchmark Comparison (v0.15.x vs v0.16.0 · Apple M3 Pro)
+
+| 性能指标 / Metrics | 优化前 (v0.15.x) | 优化后 (v0.16.0 · 87.5% ANE 3-in-1) | 提升 / Delta |
+| :--- | :--- | :--- | :--- |
+| **服务冷启动加载 / Cold Load (`load_seconds`)** | `1,245.77 s` (20m45s) | **`22.97 s`** (并发编译 48 个三合一 ANE 图) | **54× 提速（-98.2%）** |
+| **双模态全新冷检索 / Cold Dual-Modality Search** | `319.2 ms` (串行 2 次 2B) | **`61.7 ms`** (Batch=2 单次读权前向 + AMX BLAS) | **5.2× 提速** |
+| **双模态命中缓存检索 / Cached Search** | `319.2 ms` | **`2.25 ms`** (LRU 命中 + Top-K 缩略图懒加载) | **142× 提速** |
+| **22 帧全动态视频语言塔 / 2,254t Dynamic Video Lang** | `2,187.6 ms` | **`1,416.2 ms`** (75%→87.5% 完整 MLP 迁入 ANE) | **1.54× 提速** |
+| **GPU 侧算力耗时 / GPU Compute (`input_producer`)** | `2,071.1 ms` (75% 2-in-1) | **`863.6 ms`** (GPU 仅留 12.5% MLP，静音低温) | **GPU 负载降 2.4×** |
+| **ANE 合并停顿 / GPU Merge Stall (`surface_activation`)** | `188.18 ms` | **`3.01 ms`** (奇偶层 Ping-Pong 异步双缓冲) | **62.5× 提速** |
+| **16 帧常规视频推理 / 16-Frame Video Ingest** | `2,380.1 ms` | **`196.0 ms`** (自适应关键帧去重 + 视觉缓存) | **12.1× 提速** |
+| **视觉编码缓存命中 / Vision Feature Cache Hit** | `323.9 ms` | **`0.1 ms`** (64-bit FNV-1a 内容哈希缓存) | **>3,200× 提速** |
+| **正式 SQLite 体积 / SQLite DB Size (1,588 向量)** | `316 MB` | **`35 MB`** (剥离瞬态帧载荷 + 320px 缩略图) | **压缩 9.0×（-89%）** |
+| **常驻元数据内存 / Resident Metadata RAM** | `301 MB` (全量 JSON 驻留) | **`~0.65 MB`** (缩略图按 Top-K 懒加载) | **压缩 >450×** |
+| **检索相似度精度校验 / Cosine Fidelity** | `0.3887` | **`0.3887`** (小数点后 4 位完全一致) | **0 精度损失** |
+
+<details>
+<summary><b>v0.16.0 详细更新日志 / Release Notes (EN / ZH)</b></summary>
+
+#### 中文更新日志 (v0.16.0)
+- **底层 Private ANE 三合一融合 MLP（`gate + up → SwiGLU → down_proj`）**：通过 64 字节对齐的单文件双 Chunk `weight_data.bin` 突破 M3 (H15) `_ANEInMemoryModel` 校验，将 87.5% 的完整 24 层 MLP（含 `down_proj`）全部留在 3W ANE 片上 SRAM 完成；配合奇偶层 Ping-Pong 双缓冲异步 IOSurface 与 `QoS 33`（User Interactive），`surface_activation` 由 `188.18 ms` 压至 `3.01 ms`，GPU 发热与算力占用大幅下降，看视频全程静音长续航。
+- **单核融合 GPU SwiGLU + 视觉 4 槽 `MLMultiArray` 复用池**：消除每前向 168 次冗余 Metal 派发与视频批量编码的重复缓冲区分配。
+- **消除 `Qwen35.swift` 460 万元素 GPU→CPU→GPU 拷回**：改为仅收集序列级视觉掩码索引并纯 GPU 整行 scatter，数据传输量直降 2,048×。
+- **ARM64 NEON `SIMD4<Int32>` 向量化 `PillowBicubic` + 融合 `resizeNormalizedCHW`**：严格保持与 Pillow 22-bit 定点系数逐比特一致，消除中间 RGBA 缓冲与二次遍历。
+- **macOS 原生 `Vision.framework` ANE OCR 补盲**：无外挂 CC 字幕时自动采样最多 3 帧关键帧提取高清原画里的中英硬字幕与屏幕代码（均耗仅 ~6 mW），直接并入 `video_transcript` 检索通道。
+- **向量库与存储全面重构**：`NativeVectorStore` 剥离 `video_frames`/`image_base64` 等瞬态大载荷、将 `preview_data_uri` 改为 Top-K 懒加载、改用 AMX BLAS `cblas_sgemv` + 有界 Top-K 选择与 500 条分块事务删除；`ServiceRouter` 增加入库去重跳过、128 槽查询向量 LRU 缓存、双模态 Batch=2 单次前向与空集合跳过。
+- **Chrome 扩展前置过滤与安全加固**：扩展端新增 `16×16` 静止帧前置跳过（5 秒保底关键帧）与 320px 缩略图导出；修复 `serveStaticAsset` 静态目录穿越与硬编码路径、修复 `/api/embedding/v1/requests/:id` 取消路径截断、`watchDisconnect` 改为 kqueue 事件驱动；`build_native_service.sh` 支持自动原子同步至 `~/.local/share/indexed/bin/` 并签名。
+
+#### English Release Notes (v0.16.0)
+- **3-in-1 On-Chip ANE Fused MLP (`gate + up → SwiGLU → down_proj`)**: Packs `w_gate_up` and `w_down` into a single 64-byte-aligned two-chunk `weight_data.bin` accepted natively by Apple M3 (H15) `_ANEInMemoryModel`, keeping intermediate activations inside ANE SRAM and offloading 87.5% of the full 24-layer MLP to the ~3W ANE. Combined with Even/Odd Ping-Pong async IOSurface double-buffering and QoS 33 (`QOS_CLASS_USER_INTERACTIVE`), `surface_activation` drops from `188.18 ms` to `3.01 ms` with zero cosine drift (`0.3887 == 0.3887`).
+- **Fused GPU SwiGLU Kernel & Pooled Vision `MLMultiArray`s**: Replaces 7 elementwise MLX ops per layer with 1 fused Metal kernel (168 fewer dispatches/pass) and reuses a 4-slot `MLMultiArray` pool for batch vision encoding.
+- **Pure-GPU Multimodal Row Scatter (`Qwen35.swift`)**: Replaces the 4.6M-bool GPU→CPU→GPU index roundtrip with sequence-level token indices (2,048× less transfer, bit-exact).
+- **ARM64 NEON `SIMD4<Int32>` `PillowBicubic` + Fused `resizeNormalizedCHW`**: Bit-exact 22-bit fixed-point bicubic resize fused directly with FP32 CHW normalization.
+- **Native macOS `Vision.framework` ANE OCR Fallback**: Automatically extracts bilingual hard subtitles and on-screen code into `video_transcript` when no external CC exists (~6 mW average power).
+- **Zero-Bloat `NativeVectorStore` & Hardened HTTP/Router**: Strips transient base64 media blobs on persist, lazily hydrates Top-K previews from SQLite (cutting resident metadata RAM >450×), switches vector scan to AMX `cblas_sgemv` + bounded Top-K, adds ingest dedup, 128-entry query LRU cache, Batch=2 dual-modality search, kqueue disconnect watching, path-traversal protection, and automatic non-TCC runtime binary sync.
+
+</details>
+
+<details>
+<summary><b>历史基准对照 / Previous Benchmark (v0.14.8 vs v0.15.0)</b></summary>
 
 | 性能指标 / Metrics | v0.14.8 (Node.js + IPC + zvec) | v0.15.0 (All-in-Swift Zero-Node) | 变化 / Delta |
 | :--- | :--- | :--- | :--- |
@@ -45,6 +84,8 @@ This fork is deeply optimized and stress-tested on **Apple Silicon M3 series** (
 | **服务冷启动时间 / Cold Startup Time** | 2,800 ms (2.8s) | **80 ms** | **-97.1% (35×)** |
 | **常驻内存占用 / Resident Memory (RSS)** | ~480 MB (Node + Swift) | **~260 MB (Swift)** | **-220 MB (-45.8%)** |
 | **外部运行时依赖 / Runtime Dependencies** | Node.js 20+, V8, zvec C++ | **macOS 原生库 (None external)** | **完全解耦 / Fully Decoupled** |
+
+</details>
 
 📦 **最新预编译插件开箱即用 / Ready-to-use Prebuilt Extension**：前往 [Releases 页面 / Releases Page](https://github.com/Z-tar/indexed/releases) 直接下载打包好的 `indexed-extension-0.15.3.zip` 即可使用。
 

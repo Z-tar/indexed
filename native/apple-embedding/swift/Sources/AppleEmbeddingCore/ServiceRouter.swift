@@ -60,6 +60,10 @@ public final class ServiceRouter: @unchecked Sendable {
     private let requestsLock = NSLock()
     private let loadLock = NSLock()
     private let metricsLock = NSLock()
+    private let queryCacheLock = NSLock()
+    private var queryEmbeddingCache: [String: [Float]] = [:]
+    private var queryEmbeddingOrder: [String] = []
+    private let maxQueryCacheEntries = 128
     private var activeRequests: [String: CancellationToken] = [:]
     private var queuedRequests = 0
     private var runningRequests = 0
@@ -364,7 +368,10 @@ public final class ServiceRouter: @unchecked Sendable {
     }
 
     private func cancel(_ path: String) throws -> HTTPResponse {
-        let requestID = String(path.dropFirst("/v1/requests/".count))
+        let prefix = path.hasPrefix("/api/embedding/v1/requests/")
+            ? "/api/embedding/v1/requests/"
+            : "/v1/requests/"
+        let requestID = String(path.dropFirst(prefix.count))
         guard !requestID.isEmpty else { throw ServiceError.notFound("Not found") }
         let token = requestsLock.withLock { activeRequests[requestID] }
         guard let token else { throw ServiceError.notFound("未找到运行中的请求：\(requestID)") }
@@ -561,6 +568,31 @@ public final class ServiceRouter: @unchecked Sendable {
         return result
     }
 
+    private func cachedQueryVector(
+        cacheKey: String,
+        messages: [JSONValue],
+        dimension: Int,
+        cancellation: CancellationToken
+    ) throws -> [Float] {
+        if let hit = queryCacheLock.withLock({ queryEmbeddingCache[cacheKey] }) {
+            return hit
+        }
+        let result = try withInferenceSlot(cancellation: cancellation) {
+            try engine.embed(messages: messages, dimension: dimension, cancellation: cancellation)
+        }
+        queryCacheLock.withLock {
+            if queryEmbeddingCache[cacheKey] == nil {
+                queryEmbeddingOrder.append(cacheKey)
+                if queryEmbeddingOrder.count > maxQueryCacheEntries {
+                    let evicted = queryEmbeddingOrder.removeFirst()
+                    queryEmbeddingCache.removeValue(forKey: evicted)
+                }
+            }
+            queryEmbeddingCache[cacheKey] = result.vector
+        }
+        return result.vector
+    }
+
     private func apiSearch(_ request: HTTPRequest, cancellation: CancellationToken) throws -> HTTPResponse {
         try configureDeadline(request, cancellation: cancellation)
         try cancellation.check()
@@ -583,6 +615,14 @@ public final class ServiceRouter: @unchecked Sendable {
             throw ServiceError.internalFailure("Native vector store not configured")
         }
 
+        let hasVisual = store.count(collection: "video_visual") > 0
+        let hasTranscript = store.count(collection: "video_transcript") > 0
+        let visualKey = "v:\(dim):\(query)"
+        let transcriptKey = "t:\(dim):\(query)"
+
+        var visualVec: [Float]? = hasVisual ? queryCacheLock.withLock({ queryEmbeddingCache[visualKey] }) : nil
+        var transcriptVec: [Float]? = hasTranscript ? queryCacheLock.withLock({ queryEmbeddingCache[transcriptKey] }) : nil
+
         let visualMsg: [JSONValue] = [
             .object([
                 "role": .string("user"),
@@ -600,15 +640,42 @@ public final class ServiceRouter: @unchecked Sendable {
             ])
         ]
 
-        let visualEmbedding = try withInferenceSlot(cancellation: cancellation) {
-            try engine.embed(messages: visualMsg, dimension: dim, cancellation: cancellation)
-        }
-        let transcriptEmbedding = try withInferenceSlot(cancellation: cancellation) {
-            try engine.embed(messages: transcriptMsg, dimension: dim, cancellation: cancellation)
+        // Batch both uncached text queries into ONE single 2B GPU forward pass (reads weights once!)
+        if hasVisual && hasTranscript && visualVec == nil && transcriptVec == nil {
+            let batched = try withInferenceSlot(cancellation: cancellation) {
+                try engine.embedTextBatch(messagesList: [visualMsg, transcriptMsg], dimension: dim, cancellation: cancellation)
+            }
+            if batched.count == 2 {
+                visualVec = batched[0].vector
+                transcriptVec = batched[1].vector
+                queryCacheLock.withLock {
+                    for (k, v) in [(visualKey, batched[0].vector), (transcriptKey, batched[1].vector)] {
+                        if queryEmbeddingCache[k] == nil {
+                            queryEmbeddingOrder.append(k)
+                            if queryEmbeddingOrder.count > maxQueryCacheEntries {
+                                let evicted = queryEmbeddingOrder.removeFirst()
+                                queryEmbeddingCache.removeValue(forKey: evicted)
+                            }
+                        }
+                        queryEmbeddingCache[k] = v
+                    }
+                }
+            }
+        } else {
+            if hasVisual && visualVec == nil {
+                visualVec = try cachedQueryVector(cacheKey: visualKey, messages: visualMsg, dimension: dim, cancellation: cancellation)
+            }
+            if hasTranscript && transcriptVec == nil {
+                transcriptVec = try cachedQueryVector(cacheKey: transcriptKey, messages: transcriptMsg, dimension: dim, cancellation: cancellation)
+            }
         }
 
-        let visualHits = store.search(collection: "video_visual", queryVector: visualEmbedding.vector, limit: limit, filter: filter)
-        let transcriptHits = store.search(collection: "video_transcript", queryVector: transcriptEmbedding.vector, limit: limit, filter: filter)
+        let visualHits = visualVec.map {
+            store.search(collection: "video_visual", queryVector: $0, limit: limit, filter: filter)
+        } ?? []
+        let transcriptHits = transcriptVec.map {
+            store.search(collection: "video_transcript", queryVector: $0, limit: limit, filter: filter)
+        } ?? []
 
         let payload: JSONValue = .object([
             "query": .string(query),
@@ -726,6 +793,8 @@ public final class ServiceRouter: @unchecked Sendable {
         }
 
         var lastId = ""
+        var cachedCount = 0
+        var processedCount = 0
         for record in records {
             try cancellation.check()
             let kind = kindFromPath.isEmpty
@@ -736,12 +805,23 @@ public final class ServiceRouter: @unchecked Sendable {
 
             let id = record["key"]?.stringValue ?? record["id"]?.stringValue ?? UUID().uuidString
             lastId = id
+            processedCount += 1
 
             var vector: [Float] = []
             if let vecArr = record["vector"]?.arrayValue ?? record["embedding"]?.arrayValue {
                 vector = vecArr.compactMap { $0.numberValue.map(Float.init) }
             } else if let float32Arr = record["data"]?.objectValue?["float32"]?.arrayValue {
                 vector = float32Arr.compactMap { $0.numberValue.map(Float.init) }
+            }
+
+            // Skip redundant 2B inference when record already exists and caller didn't force overwrite
+            let forceReindex: Bool = {
+                if case .bool(let flag) = record["force"] { return flag }
+                return false
+            }()
+            if vector.isEmpty && !forceReindex && store.hasRecord(collection: collection, id: id) {
+                cachedCount += 1
+                continue
             }
 
             if vector.isEmpty {
@@ -830,13 +910,89 @@ public final class ServiceRouter: @unchecked Sendable {
             }
 
             try store.upsert(collection: collection, id: id, vector: vector, metadata: record)
+
+            // Ultra-low-power ANE OCR fallback for hard subtitles / screen code when no external CC exists
+            if !isTranscript && ProcessInfo.processInfo.environment["INDEXED_DISABLE_OCR"] != "1" {
+                try? maybeIndexVisualOCR(record: record, visualId: id, store: store, dim: dim, cancellation: cancellation)
+            }
         }
 
         return try response(status: 200, value: .object([
             "ok": .bool(true),
-            "cached": .bool(false),
+            "cached": .bool(processedCount > 0 && cachedCount == processedCount),
             "record_id": .string(lastId)
         ]))
+    }
+
+    private func maybeIndexVisualOCR(
+        record: [String: JSONValue],
+        visualId: String,
+        store: NativeVectorStore,
+        dim: Int,
+        cancellation: CancellationToken
+    ) throws {
+        // Skip immediately (0 ms / 0 mW) if external CC transcript is already provided or indexed
+        if let existingCC = record["transcript_text"]?.stringValue,
+           !existingCC.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return
+        }
+        let ocrId = "\(visualId):ocr"
+        if store.hasRecord(collection: "video_transcript", id: ocrId) {
+            return
+        }
+        if let vId = record["video_id"]?.stringValue, !vId.isEmpty,
+           let segIdx = record["segment_index"]?.numberValue {
+            let hasExternalCC = store.allMetadatas(collection: "video_transcript").contains { (_, meta) in
+                meta["video_id"]?.stringValue == vId && meta["segment_index"]?.numberValue == segIdx
+            }
+            if hasExternalCC { return }
+        }
+
+        // Gather up to 3 sampled raw frame payloads without touching disk
+        var rawFrames: [Data] = []
+        if let frameArr = record["video_frames"]?.arrayValue, !frameArr.isEmpty {
+            let indices: [Int] = frameArr.count <= 3
+                ? Array(0..<frameArr.count)
+                : [0, frameArr.count / 2, frameArr.count - 1]
+            for idx in indices {
+                guard let obj = frameArr[idx].objectValue else { continue }
+                let b64 = obj["image_base64"]?.stringValue
+                    ?? obj["image_url"]?.objectValue?["url"]?.stringValue.flatMap { uri -> String? in
+                        guard let marker = uri.range(of: ";base64,") else { return nil }
+                        return String(uri[marker.upperBound...])
+                    }
+                if let b64, let data = Data(base64Encoded: b64) {
+                    rawFrames.append(data)
+                }
+            }
+        } else if let b64 = record["image_base64"]?.stringValue ?? record["preview_base64"]?.stringValue,
+                  let data = Data(base64Encoded: b64) {
+            rawFrames.append(data)
+        }
+        guard !rawFrames.isEmpty else { return }
+
+        let ocrText = NativeVisionOCR.extractText(fromFrameDatas: rawFrames, cancellation: cancellation)
+        guard !ocrText.isEmpty else { return }
+
+        let msgs: [JSONValue] = [
+            .object([
+                "role": .string("user"),
+                "content": .array([
+                    .object(["type": .string("text"), "text": .string("Represent the spoken content of this video segment for semantic retrieval: \(ocrText)")])
+                ])
+            ])
+        ]
+        let res = try withInferenceSlot(cancellation: cancellation) {
+            try engine.embed(messages: msgs, dimension: dim, cancellation: cancellation)
+        }
+        guard res.vector.count == dim else { return }
+
+        var ocrMeta = NativeVectorStore.sanitizeMetadataForPersistence(record)
+        ocrMeta.removeValue(forKey: "preview_data_uri")
+        ocrMeta["record_type"] = .string("transcript")
+        ocrMeta["transcript_text"] = .string(ocrText)
+        ocrMeta["ocr_source"] = .string("apple-vision-ane")
+        try store.upsert(collection: "video_transcript", id: ocrId, vector: res.vector, metadata: ocrMeta)
     }
 
     private func apiVideos(_ request: HTTPRequest) throws -> HTTPResponse {
@@ -849,7 +1005,7 @@ public final class ServiceRouter: @unchecked Sendable {
                 "videos": .array([])
             ]))
         }
-        let videos = aggregateVideos(store: store)
+        let videos = aggregateVideos(store: store, includeThumbnail: true)
         let dim = configuration.defaultDimension
         let sliced = Array(videos.prefix(limit))
         return try response(status: 200, value: .object([
@@ -872,7 +1028,7 @@ public final class ServiceRouter: @unchecked Sendable {
                 "storage_label": .string("Apple Native SQLite + SIMD Accelerate")
             ]))
         }
-        let videos = aggregateVideos(store: store)
+        let videos = aggregateVideos(store: store, includeThumbnail: includeThumbnail)
         let totalVisual = videos.reduce(0) { $0 + $1.visualCount }
         let totalTranscript = videos.reduce(0) { $0 + $1.transcriptCount }
         return try response(status: 200, value: .object([
@@ -958,8 +1114,9 @@ public final class ServiceRouter: @unchecked Sendable {
         }
     }
 
-    private func aggregateVideos(store: NativeVectorStore) -> [VideoAggregate] {
+    private func aggregateVideos(store: NativeVectorStore, includeThumbnail: Bool = false) -> [VideoAggregate] {
         var videos: [String: VideoAggregate] = [:]
+        var firstVisualIdByVideo: [String: String] = [:]
 
         func processRow(_ id: String, _ meta: [String: JSONValue], modality: String) {
             let site = meta["source_site"]?.stringValue ?? "youtube"
@@ -973,7 +1130,7 @@ public final class ServiceRouter: @unchecked Sendable {
                 title: meta["title"]?.stringValue ?? "Untitled",
                 channel: meta["channel_name"]?.stringValue ?? meta["channel"]?.stringValue ?? "",
                 sourceUrl: meta["source_url"]?.stringValue ?? meta["sourceUrl"]?.stringValue ?? "",
-                thumbnail: meta["preview_data_uri"]?.stringValue ?? meta["thumbnail_url"]?.stringValue ?? "",
+                thumbnail: meta["thumbnail_url"]?.stringValue ?? "",
                 visualCount: 0,
                 transcriptCount: 0,
                 visualSegments: [],
@@ -987,6 +1144,7 @@ public final class ServiceRouter: @unchecked Sendable {
                 ?? (meta["segment_index"]?.stringValue.flatMap(Int.init))
             if modality == "visual" {
                 current.visualCount += 1
+                if firstVisualIdByVideo[key] == nil { firstVisualIdByVideo[key] = id }
                 if let seg = segmentIndex, seg >= 0 { current.visualSegments.insert(seg) }
             } else {
                 current.transcriptCount += 1
@@ -1001,7 +1159,7 @@ public final class ServiceRouter: @unchecked Sendable {
             current.indexedAt = max(current.indexedAt, indexedMs)
 
             if current.thumbnail.isEmpty {
-                current.thumbnail = meta["preview_data_uri"]?.stringValue ?? meta["thumbnail_url"]?.stringValue ?? ""
+                current.thumbnail = meta["thumbnail_url"]?.stringValue ?? ""
             }
             videos[key] = current
         }
@@ -1011,6 +1169,16 @@ public final class ServiceRouter: @unchecked Sendable {
         }
         for (id, meta) in store.allMetadatas(collection: "video_transcript") {
             processRow(id, meta, modality: "transcript")
+        }
+
+        if includeThumbnail && !firstVisualIdByVideo.isEmpty {
+            let previews = store.fetchPreviews(collection: "video_visual", ids: Array(firstVisualIdByVideo.values))
+            for (key, visualId) in firstVisualIdByVideo {
+                if let preview = previews[visualId], !preview.isEmpty, var agg = videos[key] {
+                    agg.thumbnail = preview
+                    videos[key] = agg
+                }
+            }
         }
 
         return videos.values.sorted { $0.indexedAt > $1.indexedAt }
@@ -1052,17 +1220,29 @@ public final class ServiceRouter: @unchecked Sendable {
 
     private func serveStaticAsset(_ pathname: String, method: String = "GET") -> HTTPResponse? {
         let cleanPath = pathname == "/" ? "/index.html" : pathname
+        guard !cleanPath.contains(".."), !cleanPath.contains("\0") else { return nil }
         let validExtensions = [".html", ".js", ".css", ".svg", ".png", ".jpg", ".jpeg", ".ico", ".json", ".woff", ".woff2"]
         guard validExtensions.contains(where: { cleanPath.hasSuffix($0) }) else { return nil }
 
+        let executableRoot = URL(fileURLWithPath: CommandLine.arguments.first ?? "")
+            .resolvingSymlinksInPath()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("dist/dashboard").path
+
         let candidates = [
             ProcessInfo.processInfo.environment["INDEXED_DASHBOARD_DIR"],
-            "/Users/r/Documents/antigravity/indexed/dist/dashboard",
-            FileManager.default.currentDirectoryPath + "/dist/dashboard"
+            FileManager.default.currentDirectoryPath + "/dist/dashboard",
+            executableRoot,
         ].compactMap { $0 }
 
+        let relative = cleanPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         for dir in candidates {
-            let fileURL = URL(fileURLWithPath: dir).appendingPathComponent(cleanPath.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
+            let baseURL = URL(fileURLWithPath: dir).standardizedFileURL
+            let fileURL = baseURL.appendingPathComponent(relative).standardizedFileURL
+            guard fileURL.path.hasPrefix(baseURL.path + "/") else { continue }
             if FileManager.default.fileExists(atPath: fileURL.path),
                let data = try? Data(contentsOf: fileURL) {
                 var mimeType = "application/octet-stream"

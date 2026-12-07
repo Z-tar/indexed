@@ -131,7 +131,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
 
     private func serveClient(_ descriptor: Int32) {
         let cancellation = CancellationToken(timeoutMS: configuration.maxRequestDurationMS)
-        var watcher: DispatchSourceTimer?
+        var watcher: DispatchSourceRead?
         defer {
             watcher?.cancel()
             _ = stateLock.withLock { clients.remove(descriptor) }
@@ -169,14 +169,11 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         }
     }
 
-    /// The helper handles one request per connection. EOF before its response
-    /// means cancellation; callers keep the read/write connection open until
-    /// completion. A duplicated descriptor prevents a close/reuse race.
-    private func watchDisconnect(_ descriptor: Int32, cancellation: CancellationToken) throws -> DispatchSourceTimer {
+    /// Event-driven disconnect watcher using kqueue DispatchSourceRead (zero polling CPU).
+    private func watchDisconnect(_ descriptor: Int32, cancellation: CancellationToken) throws -> DispatchSourceRead {
         let observed = dup(descriptor)
         guard observed >= 0 else { throw posixError("dup") }
-        let source = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-        source.schedule(deadline: .now(), repeating: .milliseconds(25), leeway: .milliseconds(5))
+        let source = DispatchSource.makeReadSource(fileDescriptor: observed, queue: DispatchQueue.global(qos: .utility))
         source.setEventHandler {
             guard !cancellation.isCancelled else { return }
             var byte: UInt8 = 0
@@ -194,6 +191,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
         let terminator = Data("\r\n\r\n".utf8)
         var data = Data()
         var headerEnd: Data.Index?
+        var parsedHead: (method: String, path: String, headers: [String: String])?
         var contentLength = 0
         var buffer = [UInt8](repeating: 0, count: 64 * 1024)
 
@@ -217,6 +215,7 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
                 }
                 headerEnd = range.upperBound
                 let head = try parseHead(data[..<range.lowerBound])
+                parsedHead = head
                 try router.configureDeadline(HTTPRequest(method: head.method, path: head.path, headers: head.headers, body: Data()), cancellation: cancellation)
                 if let encoding = head.headers["transfer-encoding"], !encoding.isEmpty {
                     throw ServiceError.invalidRequest("不支持 Transfer-Encoding", status: 411)
@@ -230,14 +229,16 @@ public final class LoopbackHTTPServer: @unchecked Sendable {
                 guard contentLength <= configuration.maxRequestBytes else {
                     throw ServiceError.invalidRequest("请求体超过 Apple helper 限制", status: 413)
                 }
+                if contentLength > 0 {
+                    data.reserveCapacity(range.upperBound + contentLength)
+                }
             }
-            if let headerEnd, data.count >= headerEnd + contentLength {
-                let head = try parseHead(data[..<(headerEnd - terminator.count)])
+            if let headerEnd, let head = parsedHead, data.count >= headerEnd + contentLength {
                 return HTTPRequest(
                     method: head.method,
                     path: head.path,
                     headers: head.headers,
-                    body: data.subdata(in: headerEnd ..< headerEnd + contentLength)
+                    body: contentLength == 0 ? Data() : data.subdata(in: headerEnd ..< headerEnd + contentLength)
                 )
             }
             if headerEnd == nil, data.count > 64 * 1024 {

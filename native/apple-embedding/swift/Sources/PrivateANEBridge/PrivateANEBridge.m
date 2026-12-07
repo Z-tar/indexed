@@ -64,6 +64,26 @@ static NSData *blob(const uint8_t *bytes, size_t count) {
     return data;
 }
 
+static NSData *twoChunkBlob(const uint8_t *bytes1, size_t count1, const uint8_t *bytes2, size_t count2) {
+    size_t chunk1Header = 64;
+    size_t chunk1Data = 128;
+    size_t chunk2Header = (chunk1Data + count1 + 63) & ~(size_t)63;
+    size_t chunk2Data = chunk2Header + 64;
+    NSMutableData *data = [NSMutableData dataWithLength:chunk2Data + count2];
+    uint8_t *target = data.mutableBytes;
+    target[0] = 1; target[4] = 2;
+    uint32_t magic = 0xdeadbeef, type = 1;
+    uint64_t len1 = count1, off1 = chunk1Data;
+    memcpy(target + chunk1Header, &magic, 4); memcpy(target + chunk1Header + 4, &type, 4);
+    memcpy(target + chunk1Header + 8, &len1, 8); memcpy(target + chunk1Header + 16, &off1, 8);
+    memcpy(target + chunk1Data, bytes1, count1);
+    uint64_t len2 = count2, off2 = chunk2Data;
+    memcpy(target + chunk2Header, &magic, 4); memcpy(target + chunk2Header + 4, &type, 4);
+    memcpy(target + chunk2Header + 8, &len2, 8); memcpy(target + chunk2Header + 16, &off2, 8);
+    memcpy(target + chunk2Data, bytes2, count2);
+    return data;
+}
+
 static IOSurfaceRef surface(size_t bytes) {
     size_t allocation = MAX((size_t)65536, (bytes + 65535) & ~(size_t)65535);
     return IOSurfaceCreate((__bridge CFDictionaryRef)@{
@@ -84,7 +104,7 @@ IndexedANEProgram *indexed_ane_create_sharing(
     @autoreleasepool { @try {
         if (!mil || !mil_bytes || mil_bytes > 16 * 1024 * 1024 || !input_sizes || !output_sizes
             || !input_count || input_count > 32 || !output_count || output_count > 32
-            || weight_data_bytes > 1024ULL * 1024 * 1024 || weight_scales_bytes > 16 * 1024 * 1024
+            || weight_data_bytes > 1024ULL * 1024 * 1024 || weight_scales_bytes > 512ULL * 1024 * 1024
             || (weight_data_bytes && !weight_data) || (weight_scales_bytes && !weight_scales)) {
             fail(error, error_capacity, @"Invalid private ANE graph or buffer limits"); return NULL;
         }
@@ -119,9 +139,15 @@ IndexedANEProgram *indexed_ane_create_sharing(
         Class surfaceClass = NSClassFromString(@"_ANEIOSurfaceObject");
         if (!framework || !descriptorClass || !modelClass || !requestClass || !surfaceClass) { fail(error, error_capacity, @"Private ANE runtime unavailable"); return NULL; }
         NSData *text = [NSData dataWithBytes:mil length:mil_bytes];
+        NSData *scaleMarker = [@"weight_scale.bin" dataUsingEncoding:NSUTF8StringEncoding];
+        BOOL usesSeparateScaleBlob = ([text rangeOfData:scaleMarker options:0 range:NSMakeRange(0, text.length)].location != NSNotFound);
         NSMutableDictionary *weights = [NSMutableDictionary new], *files = [NSMutableDictionary new];
-        if (weight_data_bytes) files[@"weight_data.bin"] = blob(weight_data, weight_data_bytes);
-        if (weight_scales_bytes) files[@"weight_scale.bin"] = blob(weight_scales, weight_scales_bytes);
+        if (weight_data_bytes && weight_scales_bytes && !usesSeparateScaleBlob) {
+            files[@"weight_data.bin"] = twoChunkBlob(weight_data, weight_data_bytes, weight_scales, weight_scales_bytes);
+        } else {
+            if (weight_data_bytes) files[@"weight_data.bin"] = blob(weight_data, weight_data_bytes);
+            if (weight_scales_bytes) files[@"weight_scale.bin"] = blob(weight_scales, weight_scales_bytes);
+        }
         for (NSString *name in files) weights[[@"@model_path/weights/" stringByAppendingString:name]] = @{@"offset": @0, @"data": files[name]};
         id descriptor = ((id (*)(id, SEL, id, id, id))objc_msgSend)(descriptorClass, @selector(modelWithMILText:weights:optionsPlist:), text, weights, nil);
         IndexedANEState *owner = [IndexedANEState new];
@@ -213,7 +239,8 @@ bool indexed_ane_evaluate(IndexedANEProgram *program, char *error, size_t error_
         IndexedANEState *owner = state(program);
         if (!owner || owner.failed) { fail(error, error_capacity, @"Private ANE program unavailable after failure"); return false; }
         NSError *nativeError = nil;
-        BOOL result = ((BOOL (*)(id, SEL, unsigned int, id, id, NSError **))objc_msgSend)(owner.model, @selector(evaluateWithQoS:options:request:error:), 21, @{}, owner.request, &nativeError);
+        // QoS 33 = QOS_CLASS_USER_INTERACTIVE for highest ANE hardware dispatch priority
+        BOOL result = ((BOOL (*)(id, SEL, unsigned int, id, id, NSError **))objc_msgSend)(owner.model, @selector(evaluateWithQoS:options:request:error:), 33, @{}, owner.request, &nativeError);
         if (!result) { owner.failed = YES; fail(error, error_capacity, nativeError.localizedDescription ?: @"Private ANE evaluation failed"); }
         return result;
     } @catch (NSException *exception) { state(program).failed = YES; fail(error, error_capacity, exception.reason); return false; } }

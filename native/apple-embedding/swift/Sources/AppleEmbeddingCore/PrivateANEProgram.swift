@@ -6,10 +6,26 @@ import PrivateANEBridge
 private final class PrivateANEWorkspace {
     let lock = NSLock()
     var shared = false
-    var outputs: [[Float16]]
+    let outputElementCounts: [Int]
+    var outputs: [[Float16]] = []
     var outputArray: MLXArray?
+    var pendingDrain: (() -> Void)?
     init(outputElements: [Int]) {
-        outputs = outputElements.map { [Float16](repeating: 0, count: $0) }
+        self.outputElementCounts = outputElements
+    }
+    func ensureOutputs() {
+        if outputs.isEmpty {
+            outputs = outputElementCounts.map { [Float16](repeating: 0, count: $0) }
+        }
+    }
+    func drainPending() {
+        if let drain = pendingDrain {
+            pendingDrain = nil
+            drain()
+        }
+    }
+    deinit {
+        drainPending()
     }
 }
 
@@ -42,10 +58,10 @@ public final class PrivateANEProgram: @unchecked Sendable {
         }
         let selectedWorkspace = sharing?.workspace ?? PrivateANEWorkspace(outputElements: outputElements)
         workspace = selectedWorkspace
-        selectedWorkspace.lock.lock()
-        defer { selectedWorkspace.lock.unlock() }
         let inputSizes = inputElements.map { $0 * MemoryLayout<Float16>.stride }
         let outputSizes = outputElements.map { $0 * MemoryLayout<Float16>.stride }
+        // `sharing`'s IOSurface descriptors are immutable once constructed, so ANE compilation
+        // can run concurrently across layers without serializing on the runtime workspace lock.
         let program = Array(mil.utf8).withUnsafeBufferPointer { text in
             weights.withUnsafeBytes { weightBytes in
                 scales.withUnsafeBytes { scaleBytes in
@@ -60,7 +76,9 @@ public final class PrivateANEProgram: @unchecked Sendable {
         handle = program
         self.inputElements = inputElements
         self.outputElements = outputElements
-        if sharing != nil { workspace.shared = true }
+        if sharing != nil {
+            selectedWorkspace.lock.withLock { workspace.shared = true }
+        }
     }
 
     deinit { indexed_ane_free(handle) }
@@ -91,6 +109,7 @@ public final class PrivateANEProgram: @unchecked Sendable {
 
     public func evaluate(updating inputs: [Int: [Float16]], cancellation: CancellationToken) throws -> [[Float16]] {
         try withEvaluation(updating: inputs, cancellation: cancellation, outputStage: "surface_read") {
+            workspace.ensureOutputs()
             var error = [CChar](repeating: 0, count: 4096)
             for index in workspace.outputs.indices {
                 let read = workspace.outputs[index].withUnsafeMutableBytes { indexed_ane_read(handle, index, $0.baseAddress, $0.count, &error, error.count) }
@@ -98,6 +117,10 @@ public final class PrivateANEProgram: @unchecked Sendable {
             }
             return workspace.outputs
         }
+    }
+
+    func drainPendingAsync() {
+        lock.withLock { workspace.drainPending() }
     }
 
     /// Consume ANE's single output directly on the language owner's GPU. The
@@ -133,46 +156,73 @@ public final class PrivateANEProgram: @unchecked Sendable {
         }
     }
 
+    /// 3-in-1 fused path: ANE outputs `[hiddenDim * rows]` = `down_ane(silu(gate_ane) * up_ane)`
+    /// directly from on-chip SRAM, and GPU adds its `down_gpu` partial sum asynchronously.
+    func evaluateDownPacked(_ packed: MLXArray, gpuDown: MLXArray,
+                            validRows: Int? = nil, rows: Int, hiddenDim: Int,
+                            cancellation: CancellationToken, lane: InferenceGate?,
+                            asyncMerge: Bool = true) throws -> MLXArray {
+        let activeRows = validRows ?? rows
+        guard inputElements.count == 1, outputElements == [hiddenDim * rows],
+              activeRows > 0, activeRows <= rows else {
+            throw ServiceError.invalidRequest("Private ANE 3-in-1 down shape differs from its output")
+        }
+        return try withPackedEvaluation(packed: packed, cancellation: cancellation, outputStage: "surface_activation", lane: lane) {
+            try borrowActivation(rows: rows, aneHidden: hiddenDim, gpuHidden: 0,
+                                 cancellation: cancellation, asyncMerge: asyncMerge) { borrowed in
+                PrivateMLPKernels.addDown(borrowed, gpuDown: gpuDown,
+                    validRows: activeRows, aneRows: rows, hiddenDim: hiddenDim)
+            }
+        }
+    }
+
     /// Zero-copy suffix fast path: accepts split gate/up GPU suffix projections
     /// directly without materializing a concatenated gpuWeight tensor per layer,
     /// and merges only `validRows` (`<= rows`) when evaluating a padded tail block.
+    /// Supports both pre-activated fused SwiGLU ANE outputs (`aneHidden * rows`) and
+    /// raw gate+up ANE outputs (`2 * aneHidden * rows`), plus async ping-pong overlap.
     func evaluateActivationPacked(_ packed: MLXArray, gpuGate: MLXArray, gpuUp: MLXArray,
                                   validRows: Int? = nil, rows: Int,
                                   aneHidden: Int, gpuHidden: Int, cancellation: CancellationToken,
-                                  lane: InferenceGate?) throws -> MLXArray {
+                                  lane: InferenceGate?, anePreActivated: Bool = false,
+                                  asyncMerge: Bool = false) throws -> MLXArray {
         let activeRows = validRows ?? rows
-        guard inputElements.count == 1, outputElements == [2 * aneHidden * rows],
+        let expectedOut = (anePreActivated ? aneHidden : 2 * aneHidden) * rows
+        guard inputElements.count == 1, outputElements == [expectedOut],
               activeRows > 0, activeRows <= rows else {
             throw ServiceError.invalidRequest("Private ANE activation shape differs from its output")
         }
         return try withPackedEvaluation(packed: packed, cancellation: cancellation, outputStage: "surface_activation", lane: lane) {
-            try borrowActivation(rows: rows, aneHidden: aneHidden, gpuHidden: gpuHidden, cancellation: cancellation) { borrowed in
+            try borrowActivation(rows: rows, aneHidden: aneHidden, gpuHidden: gpuHidden,
+                                 cancellation: cancellation, asyncMerge: asyncMerge) { borrowed in
                 PrivateMLPKernels.activation(borrowed, gpuGate: gpuGate, gpuUp: gpuUp,
-                    validRows: activeRows, aneRows: rows, aneHidden: aneHidden, gpuHidden: gpuHidden)
+                    validRows: activeRows, aneRows: rows, aneHidden: aneHidden, gpuHidden: gpuHidden,
+                    anePreActivated: anePreActivated)
             }
         }
     }
 
     private func borrowActivation(rows: Int, aneHidden: Int, gpuHidden: Int,
                                   cancellation: CancellationToken,
+                                  asyncMerge: Bool = false,
                                   merge: (MLXArray) -> MLXArray) throws -> MLXArray {
         var error = [CChar](repeating: 0, count: 4096)
         guard let pointer = indexed_ane_lock_output(handle, 0, outputElements[0] * MemoryLayout<Float16>.stride, &error, error.count) else {
             throw ServiceError.model(Self.message(error))
         }
-        defer { indexed_ane_unlock_output(handle, 0) }
+        var handoffToPending = false
+        defer {
+            if !handoffToPending {
+                indexed_ane_unlock_output(handle, 0)
+            }
+        }
         if workspace.outputArray == nil {
             guard let surface = indexed_ane_retain_output_surface(handle, 0) else {
                 throw ServiceError.model("Private ANE output storage unavailable")
             }
-            // Retain only storage, not this program: caching an array whose
-            // destructor owns the program would form a workspace cycle.
-            // Cmlx also avoids 0.31.4's retained Swift finalizer-box leak.
             workspace.outputArray = MLXArray(mlx_array_new_data_managed_payload(
                 pointer, [Int32(outputElements[0])], 1, MLX_FLOAT16, surface,
                 { payload in indexed_ane_release_surface(payload) }))
-            // Cmlx can fall back to copying an unwrappable allocation.
-            // A cached copy would become stale on the next ANE evaluation.
             let aliasesSurface = workspace.outputArray!.asData(access: .noCopy).data.withUnsafeBytes {
                 $0.baseAddress == UnsafeRawPointer(pointer)
             }
@@ -183,6 +233,16 @@ public final class PrivateANEProgram: @unchecked Sendable {
         }
         let borrowed = workspace.outputArray!
         let activation = merge(borrowed)
+        if asyncMerge {
+            asyncEval(activation)
+            let ownedHandle = self.handle
+            workspace.pendingDrain = {
+                eval(activation)
+                indexed_ane_unlock_output(ownedHandle, 0)
+            }
+            handoffToPending = true
+            return activation
+        }
         eval(activation)
         try cancellation.check()
         return activation
@@ -193,6 +253,7 @@ public final class PrivateANEProgram: @unchecked Sendable {
     private func withPackedEvaluation<T>(packed: MLXArray, cancellation: CancellationToken,
                                          outputStage: String, lane: InferenceGate? = nil, consume: () throws -> T) throws -> T {
         try lock.withLock {
+            workspace.drainPending()
             try cancellation.check()
             guard inputElements.indices.contains(0), inputElements[0] == packed.size,
                   packed.dtype == .float16 else {
@@ -341,6 +402,113 @@ public struct PrivateANELinearWeights {
             int32 gr = const()[name=string("gr"), val=int32(1)];
             tensor<fp16, [1, \(outputDimension), 1, \(sequenceLength)]> y = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=w, x=x)[name=string("conv")];
           } -> (y);
+        }
+        """
+    }
+
+    /// Fused on-chip ANE SwiGLU MIL (INT8 weights): computes `silu(gate) * up` inside
+    /// ANE SRAM, cutting output IOSurface DRAM writes & GPU reads by 50%.
+    public static func milSwiGLU(inputDimension: Int, aneHidden: Int, sequenceLength: Int) throws -> String {
+        let outputDimension = 2 * aneHidden
+        guard inputDimension > 0, inputDimension <= 32768, aneHidden > 0, outputDimension <= 32768,
+              sequenceLength >= 64, sequenceLength <= 8192, sequenceLength.isMultiple(of: 64) else {
+            throw ServiceError.invalidRequest("Invalid private ANE SwiGLU shape")
+        }
+        return """
+        program(1.3)
+        [buildInfo = dict<string, string>({{"coremlc-component-MIL", "3510.2.1"}, {"coremlc-version", "3505.4.1"}, {"coremltools-component-milinternal", ""}, {"coremltools-version", "9.0"}})]
+        {
+          func main<ios18>(tensor<fp16, [1, \(inputDimension), 1, \(sequenceLength)]> x) {
+            tensor<int8, [\(outputDimension), \(inputDimension), 1, 1]> wd = const()[name=string("wd"), val=tensor<int8, [\(outputDimension), \(inputDimension), 1, 1]>(BLOBFILE(path=string("@model_path/weights/weight_data.bin"), offset=uint64(64)))];
+            tensor<fp16, [\(outputDimension), 1, 1, 1]> ws = const()[name=string("ws"), val=tensor<fp16, [\(outputDimension), 1, 1, 1]>(BLOBFILE(path=string("@model_path/weights/weight_scale.bin"), offset=uint64(64)))];
+            tensor<fp16, [\(outputDimension), \(inputDimension), 1, 1]> w = constexpr_blockwise_shift_scale(data=wd, scale=ws)[name=string("dequant")];
+            string pt = const()[name=string("pt"), val=string("valid")];
+            tensor<int32, [2]> st = const()[name=string("st"), val=tensor<int32, [2]>([1,1])];
+            tensor<int32, [4]> pd = const()[name=string("pd"), val=tensor<int32, [4]>([0,0,0,0])];
+            tensor<int32, [2]> dl = const()[name=string("dl"), val=tensor<int32, [2]>([1,1])];
+            int32 gr = const()[name=string("gr"), val=int32(1)];
+            tensor<fp16, [1, \(outputDimension), 1, \(sequenceLength)]> y = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=w, x=x)[name=string("conv")];
+            tensor<int32, [4]> bg = const()[name=string("bg"), val=tensor<int32, [4]>([0, 0, 0, 0])];
+            tensor<int32, [4]> bu = const()[name=string("bu"), val=tensor<int32, [4]>([0, \(aneHidden), 0, 0])];
+            tensor<int32, [4]> sz = const()[name=string("sz"), val=tensor<int32, [4]>([1, \(aneHidden), 1, \(sequenceLength)])];
+            tensor<fp16, [1, \(aneHidden), 1, \(sequenceLength)]> g = slice_by_size(x=y, begin=bg, size=sz)[name=string("gate")];
+            tensor<fp16, [1, \(aneHidden), 1, \(sequenceLength)]> u = slice_by_size(x=y, begin=bu, size=sz)[name=string("up")];
+            tensor<fp16, [1, \(aneHidden), 1, \(sequenceLength)]> sg = sigmoid(x=g)[name=string("sig")];
+            tensor<fp16, [1, \(aneHidden), 1, \(sequenceLength)]> silu = mul(x=g, y=sg)[name=string("silu")];
+            tensor<fp16, [1, \(aneHidden), 1, \(sequenceLength)]> out = mul(x=silu, y=u)[name=string("swiglu")];
+          } -> (out);
+        }
+        """
+    }
+
+    /// Fused on-chip ANE SwiGLU MIL (FP16 weights for M1–M3): computes `silu(gate) * up`
+    /// inside ANE SRAM, cutting output IOSurface DRAM traffic by 50%.
+    public static func milFP16SwiGLU(inputDimension: Int, aneHidden: Int, sequenceLength: Int) throws -> String {
+        let outputDimension = 2 * aneHidden
+        guard inputDimension > 0, inputDimension <= 32768, aneHidden > 0, outputDimension <= 32768,
+              sequenceLength >= 64, sequenceLength <= 8192, sequenceLength.isMultiple(of: 64) else {
+            throw ServiceError.invalidRequest("Invalid private ANE FP16 SwiGLU shape")
+        }
+        return """
+        program(1.3)
+        [buildInfo = dict<string, string>({{"coremlc-component-MIL", "3510.2.1"}, {"coremlc-version", "3505.4.1"}, {"coremltools-component-milinternal", ""}, {"coremltools-version", "9.0"}})]
+        {
+          func main<ios18>(tensor<fp16, [1, \(inputDimension), 1, \(sequenceLength)]> x) {
+            tensor<fp16, [\(outputDimension), \(inputDimension), 1, 1]> w = const()[name=string("w"), val=tensor<fp16, [\(outputDimension), \(inputDimension), 1, 1]>(BLOBFILE(path=string("@model_path/weights/weight_data.bin"), offset=uint64(64)))];
+            string pt = const()[name=string("pt"), val=string("valid")];
+            tensor<int32, [2]> st = const()[name=string("st"), val=tensor<int32, [2]>([1,1])];
+            tensor<int32, [4]> pd = const()[name=string("pd"), val=tensor<int32, [4]>([0,0,0,0])];
+            tensor<int32, [2]> dl = const()[name=string("dl"), val=tensor<int32, [2]>([1,1])];
+            int32 gr = const()[name=string("gr"), val=int32(1)];
+            tensor<fp16, [1, \(outputDimension), 1, \(sequenceLength)]> y = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=w, x=x)[name=string("conv")];
+            tensor<int32, [4]> bg = const()[name=string("bg"), val=tensor<int32, [4]>([0, 0, 0, 0])];
+            tensor<int32, [4]> bu = const()[name=string("bu"), val=tensor<int32, [4]>([0, \(aneHidden), 0, 0])];
+            tensor<int32, [4]> sz = const()[name=string("sz"), val=tensor<int32, [4]>([1, \(aneHidden), 1, \(sequenceLength)])];
+            tensor<fp16, [1, \(aneHidden), 1, \(sequenceLength)]> g = slice_by_size(x=y, begin=bg, size=sz)[name=string("gate")];
+            tensor<fp16, [1, \(aneHidden), 1, \(sequenceLength)]> u = slice_by_size(x=y, begin=bu, size=sz)[name=string("up")];
+            tensor<fp16, [1, \(aneHidden), 1, \(sequenceLength)]> sg = sigmoid(x=g)[name=string("sig")];
+            tensor<fp16, [1, \(aneHidden), 1, \(sequenceLength)]> silu = mul(x=g, y=sg)[name=string("silu")];
+            tensor<fp16, [1, \(aneHidden), 1, \(sequenceLength)]> out = mul(x=silu, y=u)[name=string("swiglu")];
+          } -> (out);
+        }
+        """
+    }
+
+    /// 3-in-1 Fused on-chip ANE SwiGLU + Down-Projection MIL (FP16 weights for M1–M3):
+    /// computes `down_ane(silu(gate) * up)` completely inside ANE SRAM!
+    /// Intermediate `[aneHidden, S]` never leaves ANE SRAM; output shrinks to `[inputDimension, S]`.
+    /// `w_down` is passed via the `weight_scale.bin` blob slot (`scales: [Float16]`).
+    public static func milFP16SwiGLUDown(inputDimension: Int, aneHidden: Int, sequenceLength: Int) throws -> String {
+        let gateUpOut = 2 * aneHidden
+        guard inputDimension > 0, inputDimension <= 32768, aneHidden > 0, gateUpOut <= 32768,
+              sequenceLength >= 64, sequenceLength <= 8192, sequenceLength.isMultiple(of: 64) else {
+            throw ServiceError.invalidRequest("Invalid private ANE 3-in-1 FP16 SwiGLU+Down shape")
+        }
+        let bytes1 = UInt64(gateUpOut) * UInt64(inputDimension) * 2
+        let offset2 = (128 + bytes1 + 63) & ~UInt64(63)
+        return """
+        program(1.3)
+        [buildInfo = dict<string, string>({{"coremlc-component-MIL", "3510.2.1"}, {"coremlc-version", "3505.4.1"}, {"coremltools-component-milinternal", ""}, {"coremltools-version", "9.0"}})]
+        {
+          func main<ios18>(tensor<fp16, [1, \(inputDimension), 1, \(sequenceLength)]> x) {
+            tensor<fp16, [\(gateUpOut), \(inputDimension), 1, 1]> w = const()[name=string("w"), val=tensor<fp16, [\(gateUpOut), \(inputDimension), 1, 1]>(BLOBFILE(path=string("@model_path/weights/weight_data.bin"), offset=uint64(64)))];
+            tensor<fp16, [\(inputDimension), \(aneHidden), 1, 1]> wd = const()[name=string("wd"), val=tensor<fp16, [\(inputDimension), \(aneHidden), 1, 1]>(BLOBFILE(path=string("@model_path/weights/weight_data.bin"), offset=uint64(\(offset2))))];
+            string pt = const()[name=string("pt"), val=string("valid")];
+            tensor<int32, [2]> st = const()[name=string("st"), val=tensor<int32, [2]>([1,1])];
+            tensor<int32, [4]> pd = const()[name=string("pd"), val=tensor<int32, [4]>([0,0,0,0])];
+            tensor<int32, [2]> dl = const()[name=string("dl"), val=tensor<int32, [2]>([1,1])];
+            int32 gr = const()[name=string("gr"), val=int32(1)];
+            tensor<fp16, [1, \(gateUpOut), 1, \(sequenceLength)]> y = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=w, x=x)[name=string("conv")];
+            tensor<int32, [4]> bg = const()[name=string("bg"), val=tensor<int32, [4]>([0, 0, 0, 0])];
+            tensor<int32, [4]> bu = const()[name=string("bu"), val=tensor<int32, [4]>([0, \(aneHidden), 0, 0])];
+            tensor<int32, [4]> sz = const()[name=string("sz"), val=tensor<int32, [4]>([1, \(aneHidden), 1, \(sequenceLength)])];
+            tensor<fp16, [1, \(aneHidden), 1, \(sequenceLength)]> g = slice_by_size(x=y, begin=bg, size=sz)[name=string("gate")];
+            tensor<fp16, [1, \(aneHidden), 1, \(sequenceLength)]> u = slice_by_size(x=y, begin=bu, size=sz)[name=string("up")];
+            tensor<fp16, [1, \(aneHidden), 1, \(sequenceLength)]> sg = sigmoid(x=g)[name=string("sig")];
+            tensor<fp16, [1, \(aneHidden), 1, \(sequenceLength)]> silu = mul(x=g, y=sg)[name=string("silu")];
+            tensor<fp16, [1, \(aneHidden), 1, \(sequenceLength)]> act = mul(x=silu, y=u)[name=string("swiglu")];
+            tensor<fp16, [1, \(inputDimension), 1, \(sequenceLength)]> out = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=wd, x=act)[name=string("down")];
+          } -> (out);
         }
         """
     }

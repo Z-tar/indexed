@@ -55,4 +55,15 @@ release_files=(
   licenses/*(N.)
 )
 shasum -a 256 $release_files > SHA256SUMS
+
+# Sync to non-TCC runtime directory if present so LaunchAgent never drifts or stalls
+RUNTIME_BIN_DIR="${INDEXED_RUNTIME_BIN_DIR:-$HOME/.local/share/indexed/bin}"
+if [[ -d "$RUNTIME_BIN_DIR" ]]; then
+  cp -f "$OUTPUT_DIR/indexed-apple-embedding" "$RUNTIME_BIN_DIR/indexed-apple-embedding.new"
+  mv -f "$RUNTIME_BIN_DIR/indexed-apple-embedding.new" "$RUNTIME_BIN_DIR/indexed-apple-embedding"
+  cp -f "$OUTPUT_DIR/mlx.metallib" "$RUNTIME_BIN_DIR/mlx.metallib"
+  chmod 0755 "$RUNTIME_BIN_DIR/indexed-apple-embedding"
+  codesign --force --sign - "$RUNTIME_BIN_DIR/indexed-apple-embedding" >/dev/null 2>&1 || true
+fi
+
 print "$OUTPUT_DIR"

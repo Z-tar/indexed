@@ -87,7 +87,7 @@ This fork is deeply optimized and stress-tested on **Apple Silicon M3 series** (
 
 </details>
 
-📦 **最新预编译插件开箱即用 / Ready-to-use Prebuilt Extension**：前往 [Releases 页面 / Releases Page](https://github.com/Z-tar/indexed/releases) 直接下载打包好的 `indexed-extension-0.15.3.zip` 即可使用。
+📦 **最新预编译插件开箱即用 / Ready-to-use Prebuilt Extension**：前往 [Releases 页面 / Releases Page](https://github.com/Z-tar/indexed/releases) 直接下载打包好的 `indexed-extension-0.16.0.zip` 即可使用。
 
 ---
 

@@ -26,10 +26,11 @@ import { applyVideoActivity } from "./library-state.js";
 import { queueItemReadyNow } from "./queue-state.js";
 import { prepareCapturedVideoForIngest } from "./video-ingest.js";
 
-const DEFAULT_CONFIG = { ...DIRECT_DEFAULT_CONFIG };
+const DEFAULT_CONFIG = { ...DIRECT_DEFAULT_CONFIG, idleUnloadEnabled: true };
 const SYNC_CONFIG_KEYS = [
   "backendMode",
   "controlPlaneUrl",
+  "idleUnloadEnabled",
   "embeddingBaseUrl",
   "embeddingModel",
   "embeddingDimension",
@@ -2077,6 +2078,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         controlPlaneUrl: normalizeControlPlaneUrl(String(
           incoming.controlPlaneUrl || current.controlPlaneUrl || DIRECT_DEFAULT_CONFIG.controlPlaneUrl,
         )),
+        idleUnloadEnabled: Object.prototype.hasOwnProperty.call(incoming, "idleUnloadEnabled")
+          ? Boolean(incoming.idleUnloadEnabled)
+          : current.idleUnloadEnabled !== false,
         embeddingBaseUrl: nextEmbeddingBaseUrl,
         embeddingModel: nextEmbeddingModel,
         embeddingDimension: nextEmbeddingDimension,
@@ -2097,6 +2101,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (incoming.clearSecurityToken) next.ossSecurityToken = "";
       await saveSyncedConfig(next);
       await chrome.storage.local.set(pickConfig(next, LOCAL_CREDENTIAL_KEYS));
+      if (next.backendMode === "local") {
+        try {
+          await localServerRequest(next, "/api/memory-lifecycle", {
+            method: "POST",
+            body: JSON.stringify({ enabled: next.idleUnloadEnabled !== false, idle_unload_seconds: 300 }),
+          });
+        } catch {}
+      }
       const queuedForRetry = Object.prototype.hasOwnProperty.call(incoming, "backendMode")
         || Object.prototype.hasOwnProperty.call(incoming, "controlPlaneUrl")
         ? await retryQueuedItemsNow()
@@ -2112,6 +2124,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         hasSecurityToken: Boolean(next.ossSecurityToken),
         queuedForRetry,
       };
+    }
+    if (message?.type === "SET_MEMORY_LIFECYCLE") {
+      const current = await readConfig();
+      const enabled = message.enabled !== false;
+      const next = { ...current, idleUnloadEnabled: enabled };
+      await saveSyncedConfig(next);
+      let synced = false;
+      if (next.backendMode === "local") {
+        try {
+          await localServerRequest(next, "/api/memory-lifecycle", {
+            method: "POST",
+            body: JSON.stringify({ enabled, idle_unload_seconds: 300 }),
+          });
+          synced = true;
+        } catch {}
+      }
+      return { ok: true, enabled, synced };
     }
     if (message?.type === "TEST_CONFIG") {
       const current = await readConfig();

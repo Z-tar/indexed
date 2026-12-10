@@ -54,6 +54,9 @@ public final class ServiceRouter: @unchecked Sendable {
     private let engine: EmbeddingEngine
     private let configuration: ServiceConfiguration
     public let vectorStore: NativeVectorStore?
+    public let ingestSpool: DiskIngestSpool?
+    private let settingsFileURL: URL?
+    private let defaultIdleUnloadSeconds: Double
     private let startedAt = Date()
     private let requestSlots: DispatchSemaphore
     private let requestCapacity: DispatchSemaphore
@@ -76,7 +79,10 @@ public final class ServiceRouter: @unchecked Sendable {
     public init(
         engine: EmbeddingEngine,
         configuration: ServiceConfiguration,
-        vectorStore: NativeVectorStore? = nil
+        vectorStore: NativeVectorStore? = nil,
+        spoolDirectory: URL? = nil,
+        idleUnloadSeconds: Double = 0,
+        settingsFileURL: URL? = nil
     ) throws {
         guard officialDimensions.contains(configuration.defaultDimension) else {
             throw ServiceError.invalidRequest("默认维度不受支持")
@@ -96,10 +102,32 @@ public final class ServiceRouter: @unchecked Sendable {
         self.engine = engine
         self.configuration = configuration
         self.vectorStore = vectorStore
+        self.settingsFileURL = settingsFileURL
+        self.defaultIdleUnloadSeconds = idleUnloadSeconds > 0 ? idleUnloadSeconds : 300
+        if let spoolDirectory {
+            self.ingestSpool = try DiskIngestSpool(directoryURL: spoolDirectory)
+        } else {
+            self.ingestSpool = nil
+        }
         self.requestSlots = DispatchSemaphore(value: configuration.maxConcurrentRequests)
         self.requestCapacity = DispatchSemaphore(
             value: configuration.maxConcurrentRequests + configuration.maxQueuedRequests
         )
+        if let spool = self.ingestSpool {
+            spool.setProcessor { [weak self] job in
+                guard let self else { return }
+                let token = CancellationToken(timeoutMS: max(180_000, self.configuration.maxRequestDurationMS))
+                try self.processIngestBody(pathname: job.pathname, body: job.body, cancellation: token)
+            }
+            spool.startDrainingIfNeeded()
+        }
+        if idleUnloadSeconds > 0 {
+            let spool = self.ingestSpool
+            engine.configureIdleUnload(seconds: idleUnloadSeconds) {
+                guard let spool else { return true }
+                return !spool.hasPendingWork
+            }
+        }
     }
 
     public func route(_ request: HTTPRequest, cancellation: CancellationToken = CancellationToken()) -> HTTPResponse {
@@ -117,6 +145,15 @@ public final class ServiceRouter: @unchecked Sendable {
             if request.method == "GET", pathname == "/api/videos" { return try apiVideos(request) }
             if request.method == "GET", pathname == "/api/extension-library" { return try apiExtensionLibrary(request) }
             if request.method == "DELETE", pathname.hasPrefix("/api/videos/") { return try apiDeleteVideo(pathname) }
+            if request.method == "POST", pathname == "/api/warmup" {
+                return try apiWarmup()
+            }
+            if request.method == "POST", pathname == "/api/unload" {
+                return try apiUnload()
+            }
+            if request.method == "POST", pathname == "/api/memory-lifecycle" {
+                return try apiSetMemoryLifecycle(request)
+            }
             if request.method == "POST", pathname == "/api/search" {
                 return try apiSearch(request, cancellation: cancellation)
             }
@@ -238,6 +275,8 @@ public final class ServiceRouter: @unchecked Sendable {
             "requests_total": .number(Double(metrics.total)),
             "requests_succeeded": .number(Double(metrics.succeeded)),
             "requests_failed": .number(Double(metrics.failed)),
+            "memory_lifecycle": memoryLifecycleJSON(),
+            "spool": spoolStatusJSON(),
             "request_latency_ms_average": .number(
                 metrics.total > 0 ? metrics.cumulativeMS / Double(metrics.total) : 0
             ),
@@ -469,9 +508,99 @@ public final class ServiceRouter: @unchecked Sendable {
             "reranker": .object([
                 "ok": .bool(true),
                 "enabled": .bool(false)
-            ])
+            ]),
+            "memoryLifecycle": memoryLifecycleJSON(),
+            "spool": spoolStatusJSON()
         ])
         return try response(status: 200, value: payload)
+    }
+
+    private func memoryLifecycleJSON() -> JSONValue {
+        guard let lc = engine.memoryLifecycleStatus else { return .null }
+        return .object([
+            "mlx_loaded": .bool(lc.mlxLoaded),
+            "ane_precompiled_layers": .number(Double(lc.anePrecompiledLayers)),
+            "idle_unload_seconds": .number(lc.idleUnloadSeconds),
+            "unload_count": .number(Double(lc.unloadCount)),
+            "reload_count": .number(Double(lc.reloadCount)),
+            "last_reload_seconds": .number(lc.lastReloadSeconds),
+            "mlx_active_bytes": .number(Double(lc.mlxActiveBytes)),
+            "mlx_cache_bytes": .number(Double(lc.mlxCacheBytes)),
+        ])
+    }
+
+    private func spoolStatusJSON() -> JSONValue {
+        guard let spool = ingestSpool else { return .null }
+        let st = spool.status
+        return .object([
+            "pending_jobs": .number(Double(st.pendingJobs)),
+            "pending_bytes": .number(Double(st.pendingBytes)),
+            "is_draining": .bool(st.isDraining),
+            "drained_total": .number(Double(st.drainedTotal)),
+            "failed_total": .number(Double(st.failedTotal)),
+        ])
+    }
+
+    private func apiWarmup() throws -> HTTPResponse {
+        engine.warmupAsync()
+        return try response(status: 200, value: .object([
+            "ok": .bool(true),
+            "mlx_loaded": .bool(engine.isReadyForImmediateInference),
+            "memory_lifecycle": memoryLifecycleJSON(),
+            "spool": spoolStatusJSON(),
+        ]))
+    }
+
+    private func apiUnload() throws -> HTTPResponse {
+        let unloaded = engine.unloadIdleWeights(force: true)
+        return try response(status: 200, value: .object([
+            "ok": .bool(true),
+            "unloaded": .bool(unloaded),
+            "mlx_loaded": .bool(engine.isReadyForImmediateInference),
+            "memory_lifecycle": memoryLifecycleJSON(),
+            "spool": spoolStatusJSON(),
+        ]))
+    }
+
+    private func apiSetMemoryLifecycle(_ request: HTTPRequest) throws -> HTTPResponse {
+        guard !request.body.isEmpty,
+              let bodyObj = try? JSONDecoder().decode(JSONValue.self, from: request.body).objectValue else {
+            throw ServiceError.invalidRequest("Body must be a JSON object")
+        }
+        let enabled: Bool = {
+            if case .bool(let flag) = bodyObj["enabled"] { return flag }
+            return true
+        }()
+        let requestedSeconds = bodyObj["idle_unload_seconds"]?.numberValue ?? defaultIdleUnloadSeconds
+        let effectiveSeconds = enabled ? max(30, requestedSeconds) : 0
+        let spool = self.ingestSpool
+        engine.configureIdleUnload(seconds: effectiveSeconds) {
+            guard let spool else { return true }
+            return !spool.hasPendingWork
+        }
+        if !enabled && !engine.isReadyForImmediateInference {
+            engine.warmupAsync()
+        }
+        if let settingsFileURL {
+            let payload: JSONValue = .object([
+                "idleUnloadEnabled": .bool(enabled),
+                "idleUnloadSeconds": .number(max(30, requestedSeconds)),
+            ])
+            if let data = try? JSONEncoder().encode(payload) {
+                try? FileManager.default.createDirectory(
+                    at: settingsFileURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try? data.write(to: settingsFileURL, options: .atomic)
+            }
+        }
+        return try response(status: 200, value: .object([
+            "ok": .bool(true),
+            "enabled": .bool(enabled),
+            "idle_unload_seconds": .number(effectiveSeconds),
+            "memory_lifecycle": memoryLifecycleJSON(),
+            "spool": spoolStatusJSON(),
+        ]))
     }
 
     private func apiVectors() throws -> HTTPResponse {
@@ -777,7 +906,6 @@ public final class ServiceRouter: @unchecked Sendable {
             throw ServiceError.invalidRequest("Ingest body must be valid JSON")
         }
 
-        let dim = configuration.defaultDimension
         let pathname = request.path.components(separatedBy: "?").first ?? request.path
         let kindFromPath = pathname.hasPrefix("/api/ingest/")
             ? String(pathname.dropFirst("/api/ingest/".count))
@@ -792,6 +920,97 @@ public final class ServiceRouter: @unchecked Sendable {
             throw ServiceError.invalidRequest("Expected record object or array")
         }
 
+        // Fast-path check: if spooling is enabled and MLX is currently unloaded (or spool still draining),
+        // avoid waking up MLX for already-indexed records, and immediately spool uncached records to disk (~1 ms).
+        if let spool = ingestSpool, (!engine.isReadyForImmediateInference || spool.hasPendingWork) {
+            var lastId = ""
+            var needsEmbedding = false
+            for record in records {
+                let kind = kindFromPath.isEmpty
+                    ? (record["kind"]?.stringValue ?? record["record_type"]?.stringValue ?? "visual")
+                    : kindFromPath
+                let isTranscript = kind == "transcript" || kind.contains("transcript")
+                let collection = isTranscript ? "video_transcript" : "video_visual"
+                let id = record["key"]?.stringValue ?? record["id"]?.stringValue ?? UUID().uuidString
+                lastId = id
+                let hasPrecomputedVector = (record["vector"]?.arrayValue != nil)
+                    || (record["embedding"]?.arrayValue != nil)
+                    || (record["data"]?.objectValue?["float32"]?.arrayValue != nil)
+                let forceReindex: Bool = {
+                    if case .bool(let flag) = record["force"] { return flag }
+                    return false
+                }()
+                if !hasPrecomputedVector && (forceReindex || !store.hasRecord(collection: collection, id: id)) {
+                    needsEmbedding = true
+                    break
+                }
+            }
+            if !needsEmbedding {
+                return try response(status: 200, value: .object([
+                    "ok": .bool(true),
+                    "cached": .bool(true),
+                    "queued": .bool(false),
+                    "record_id": .string(lastId)
+                ]))
+            }
+            try spool.enqueue(pathname: pathname, body: request.body, recordID: lastId)
+            engine.warmupAsync()
+            return try response(status: 200, value: .object([
+                "ok": .bool(true),
+                "cached": .bool(false),
+                "queued": .bool(true),
+                "record_id": .string(lastId)
+            ]))
+        }
+
+        let (lastId, allCached) = try processIngestRecords(
+            records: records,
+            kindFromPath: kindFromPath,
+            store: store,
+            cancellation: cancellation
+        )
+        return try response(status: 200, value: .object([
+            "ok": .bool(true),
+            "cached": .bool(allCached),
+            "queued": .bool(false),
+            "record_id": .string(lastId)
+        ]))
+    }
+
+    @discardableResult
+    private func processIngestBody(pathname: String, body: Data, cancellation: CancellationToken) throws -> (String, Bool) {
+        guard let store = vectorStore else {
+            throw ServiceError.internalFailure("Native vector store not configured")
+        }
+        guard let bodyObj = try? JSONDecoder().decode(JSONValue.self, from: body) else {
+            throw ServiceError.invalidRequest("Ingest body must be valid JSON")
+        }
+        let kindFromPath = pathname.hasPrefix("/api/ingest/")
+            ? String(pathname.dropFirst("/api/ingest/".count))
+            : ""
+        let records: [[String: JSONValue]]
+        if let arr = bodyObj.arrayValue {
+            records = arr.compactMap { $0.objectValue }
+        } else if let obj = bodyObj.objectValue {
+            records = [obj]
+        } else {
+            throw ServiceError.invalidRequest("Expected record object or array")
+        }
+        return try processIngestRecords(
+            records: records,
+            kindFromPath: kindFromPath,
+            store: store,
+            cancellation: cancellation
+        )
+    }
+
+    private func processIngestRecords(
+        records: [[String: JSONValue]],
+        kindFromPath: String,
+        store: NativeVectorStore,
+        cancellation: CancellationToken
+    ) throws -> (String, Bool) {
+        let dim = configuration.defaultDimension
         var lastId = ""
         var cachedCount = 0
         var processedCount = 0
@@ -917,11 +1136,7 @@ public final class ServiceRouter: @unchecked Sendable {
             }
         }
 
-        return try response(status: 200, value: .object([
-            "ok": .bool(true),
-            "cached": .bool(processedCount > 0 && cachedCount == processedCount),
-            "record_id": .string(lastId)
-        ]))
+        return (lastId, processedCount > 0 && cachedCount == processedCount)
     }
 
     private func maybeIndexVisualOCR(

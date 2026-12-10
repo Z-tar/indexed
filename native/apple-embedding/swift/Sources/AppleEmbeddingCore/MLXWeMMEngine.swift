@@ -46,7 +46,21 @@ public enum CoreMLDecoderLoadingStrategy: String, Sendable {
 
 public final class MLXWeMMEngine: EmbeddingEngine, @unchecked Sendable {
     private let modelPackage: ValidatedModelPackage
-    private let languageModel: Qwen35Language.LanguageModel
+    private let languageModelConfig: Qwen35Configuration
+    private let languageBaseConfig: BaseConfiguration
+    private let developmentPrivateMLP: PrivateMLPConfiguration?
+    private let developmentGDNProfile: Data?
+    private let lifecycleLock = NSLock()
+    private var _languageModel: Qwen35Language.LanguageModel?
+    private var inFlightRequests = 0
+    private var lastActivityUptime: Double = ProcessInfo.processInfo.systemUptime
+    private var idleUnloadSeconds: Double = 0
+    private var canUnloadCheck: (@Sendable () -> Bool)?
+    private var idleTimer: DispatchSourceTimer?
+    private var unloadCount = 0
+    private var reloadCount = 0
+    private var lastReloadSeconds = 0.0
+    private var warmupInProgress = false
     private let tokenizer: any MLXLMCommon.Tokenizer
     private let visionModel: MLModel
     private let visionComputeTarget: VisionComputeTarget
@@ -73,6 +87,29 @@ public final class MLXWeMMEngine: EmbeddingEngine, @unchecked Sendable {
     private var visionFeatureOrder: [UInt64] = []
     private let maxVisionCacheEntries = 64
     public var maxConcurrentRequests: Int { pipeline.admission.capacity }
+
+    public var isReadyForImmediateInference: Bool {
+        lifecycleLock.withLock { _languageModel != nil }
+    }
+
+    public var memoryLifecycleStatus: EngineMemoryLifecycleStatus? {
+        lifecycleLock.withLock {
+            EngineMemoryLifecycleStatus(
+                mlxLoaded: _languageModel != nil,
+                anePrecompiledLayers: privateMLPContext?.precompiledLayerCount ?? 0,
+                idleUnloadSeconds: idleUnloadSeconds,
+                unloadCount: unloadCount,
+                reloadCount: reloadCount,
+                lastReloadSeconds: lastReloadSeconds,
+                mlxActiveBytes: Memory.activeMemory,
+                mlxCacheBytes: Memory.cacheMemory
+            )
+        }
+    }
+
+    deinit {
+        idleTimer?.cancel()
+    }
 
     public var metadata: EngineMetadata {
         let languageBackend = if languageComputeTarget == .ane {
@@ -110,7 +147,7 @@ public final class MLXWeMMEngine: EmbeddingEngine, @unchecked Sendable {
             }.joined(separator: ","),
             decoderLoadingStrategy: decoderBundles.isEmpty ? nil : decoderLoadingStrategy.rawValue,
             languageCompute: languageComputeTarget.rawValue,
-            mlxDecoderLoaded: languageComputeTarget != .ane,
+            mlxDecoderLoaded: languageComputeTarget != .ane && isReadyForImmediateInference,
             mlxDevice: languageComputeTarget == .ane ? "cpu" : "gpu",
             maxModelLength: languageComputeTarget == .ane
                 ? (decoderBundles.map(\.sequenceLength).max() ?? 0) : 8192,
@@ -121,6 +158,10 @@ public final class MLXWeMMEngine: EmbeddingEngine, @unchecked Sendable {
 
     private init(
         modelPackage: ValidatedModelPackage,
+        languageModelConfig: Qwen35Configuration,
+        languageBaseConfig: BaseConfiguration,
+        developmentPrivateMLP: PrivateMLPConfiguration?,
+        developmentGDNProfile: Data?,
         languageModel: Qwen35Language.LanguageModel,
         tokenizer: any MLXLMCommon.Tokenizer,
         visionModel: MLModel,
@@ -136,7 +177,11 @@ public final class MLXWeMMEngine: EmbeddingEngine, @unchecked Sendable {
         pipeline: InferencePipeline, normalizationTable: [Float]
     ) {
         self.modelPackage = modelPackage
-        self.languageModel = languageModel
+        self.languageModelConfig = languageModelConfig
+        self.languageBaseConfig = languageBaseConfig
+        self.developmentPrivateMLP = developmentPrivateMLP
+        self.developmentGDNProfile = developmentGDNProfile
+        self._languageModel = languageModel
         self.tokenizer = tokenizer
         self.visionModel = visionModel
         self.visionComputeTarget = visionComputeTarget
@@ -312,6 +357,10 @@ public final class MLXWeMMEngine: EmbeddingEngine, @unchecked Sendable {
 
         var engine = MLXWeMMEngine(
             modelPackage: modelPackage,
+            languageModelConfig: config,
+            languageBaseConfig: baseConfig,
+            developmentPrivateMLP: developmentPrivateMLP,
+            developmentGDNProfile: developmentGDNProfile,
             languageModel: languageModel,
             tokenizer: tokenizer,
             visionModel: visionModel,
@@ -342,6 +391,10 @@ public final class MLXWeMMEngine: EmbeddingEngine, @unchecked Sendable {
             let warmupSeconds = seconds(warmupStarted.duration(to: .now))
             engine = MLXWeMMEngine(
                 modelPackage: modelPackage,
+                languageModelConfig: config,
+                languageBaseConfig: baseConfig,
+                developmentPrivateMLP: developmentPrivateMLP,
+                developmentGDNProfile: developmentGDNProfile,
                 languageModel: languageModel,
                 tokenizer: tokenizer,
                 visionModel: visionModel,
@@ -359,6 +412,181 @@ public final class MLXWeMMEngine: EmbeddingEngine, @unchecked Sendable {
             )
         }
         return engine
+    }
+
+    /// Build or reload the MLX language weights while reusing any precompiled
+    /// Private ANE MLP programs stored in `privateMLPContext` (~1.5s vs ~22s).
+    /// Must be called inside `pipeline.withStage(.language)`.
+    private func ensureLanguageModelLoaded() throws -> Qwen35Language.LanguageModel {
+        if let existing = lifecycleLock.withLock({ _languageModel }) {
+            return existing
+        }
+        let started = ContinuousClock.now
+        let model: Qwen35Language.LanguageModel
+        if languageComputeTarget == .ane {
+            model = try Device.withDefaultDevice(.cpu) {
+                let m = Qwen35Language.LanguageModel(languageModelConfig, embeddingOnly: true)
+                try loadCoreMLFrontendWeights(
+                    modelDirectory: modelPackage.languageURL.deletingLastPathComponent(),
+                    model: m,
+                    perLayerQuantization: languageBaseConfig.perLayerQuantization
+                )
+                return m
+            }
+        } else {
+            model = Qwen35Language.LanguageModel(languageModelConfig, embeddingOnly: true)
+            try loadWeights(
+                modelDirectory: modelPackage.languageURL.deletingLastPathComponent(),
+                model: model,
+                perLayerQuantization: languageBaseConfig.perLayerQuantization
+            )
+        }
+        if let developmentPrivateMLP, let context = privateMLPContext {
+            _ = try PrivateHybridMLP.install(in: model, configuration: developmentPrivateMLP, context: context)
+            try FastQ8Projection.installGDN(in: model, context: context)
+            if developmentGDNProfile != nil, let recurrence = context.recurrence {
+                let pipeline = self.pipeline
+                model.setEmbeddingPrefillBackend { layer, q, k, v, g, beta, state, mask in
+                    guard context.recurrenceAllowed else { return nil }
+                    do {
+                        let slot = (layer / 4) * 3 + layer % 4
+                        let evaluate = {
+                            try recurrence.evaluate(q: q, k: k, v: v, g: g, beta: beta,
+                                state: state, mask: mask, layerSlot: slot,
+                                cancellation: context.requestCancellation)
+                        }
+                        if slot == 0 {
+                            return try pipeline.ane.withPermit(priority: true,
+                                cancellation: context.requestCancellation, evaluate)
+                        }
+                        return try evaluate()
+                    } catch ServiceError.cancelled { return (.zeros(v.shape, dtype: v.dtype), state) }
+                    catch {
+                        context.fallback("recurrence_error", layer: "decoder-\(layer)", error: error)
+                        return nil
+                    }
+                }
+            }
+        }
+        let elapsed = seconds(started.duration(to: .now))
+        lifecycleLock.withLock {
+            _languageModel = model
+            reloadCount += 1
+            lastReloadSeconds = elapsed
+            lastActivityUptime = ProcessInfo.processInfo.systemUptime
+        }
+        let activeMB = Double(Memory.activeMemory) / (1024 * 1024)
+        fputs(String(format: "[apple-embedding] reloaded MLX language weights in %.2fs (reused %d precompiled ANE layers; MLX active=%.1f MB)\n",
+                     elapsed, privateMLPContext?.precompiledLayerCount ?? 0, activeMB), stderr)
+        return model
+    }
+
+    public func configureIdleUnload(seconds: Double, canUnload: @escaping @Sendable () -> Bool) {
+        lifecycleLock.withLock {
+            idleTimer?.cancel()
+            idleTimer = nil
+            idleUnloadSeconds = max(0, seconds)
+            canUnloadCheck = canUnload
+            lastActivityUptime = ProcessInfo.processInfo.systemUptime
+            guard idleUnloadSeconds > 0 else { return }
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            let interval = max(2.0, min(15.0, idleUnloadSeconds / 4.0))
+            timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .seconds(1))
+            timer.setEventHandler { [weak self] in
+                _ = self?.unloadIdleWeights(force: false)
+            }
+            timer.resume()
+            idleTimer = timer
+        }
+        if seconds > 0 {
+            fputs(String(format: "[apple-embedding] idle MLX weight unload enabled (timeout=%.0fs; ANE programs remain resident for fast reload)\n", seconds), stderr)
+        }
+    }
+
+    public func warmupAsync() {
+        let shouldStart = lifecycleLock.withLock { () -> Bool in
+            guard _languageModel == nil, !warmupInProgress else { return false }
+            warmupInProgress = true
+            return true
+        }
+        guard shouldStart else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            defer { self.lifecycleLock.withLock { self.warmupInProgress = false } }
+            let token = CancellationToken(timeoutMS: 120_000)
+            do {
+                try self.pipeline.admission.withPermit(cancellation: token) {
+                    try self.pipeline.withStage(.language, cancellation: token) {
+                        _ = try self.ensureLanguageModelLoaded()
+                    }
+                }
+            } catch {
+                fputs("[apple-embedding] background warmup failed: \(error)\n", stderr)
+            }
+        }
+    }
+
+    @discardableResult
+    public func unloadIdleWeights(force: Bool) -> Bool {
+        let checkCanUnload = lifecycleLock.withLock { canUnloadCheck }
+        if !force, let checkCanUnload, !checkCanUnload() {
+            return false
+        }
+        let shouldAttempt = lifecycleLock.withLock { () -> Bool in
+            guard _languageModel != nil, inFlightRequests == 0 else { return false }
+            if force { return true }
+            guard idleUnloadSeconds > 0 else { return false }
+            return (ProcessInfo.processInfo.systemUptime - lastActivityUptime) >= idleUnloadSeconds
+        }
+        guard shouldAttempt else { return false }
+
+        let token = CancellationToken(timeoutMS: 5_000)
+        let didUnload: Bool
+        do {
+            didUnload = try pipeline.admission.withPermit(cancellation: token) {
+                try pipeline.withStage(.language, cancellation: token) {
+                    var releasedModel: Qwen35Language.LanguageModel? = lifecycleLock.withLock {
+                        guard _languageModel != nil, inFlightRequests == 0 else { return nil }
+                        if !force {
+                            guard idleUnloadSeconds > 0,
+                                  (ProcessInfo.processInfo.systemUptime - lastActivityUptime) >= idleUnloadSeconds else {
+                                return nil
+                            }
+                        }
+                        let old = _languageModel
+                        _languageModel = nil
+                        unloadCount += 1
+                        return old
+                    }
+                    guard releasedModel != nil else { return false }
+                    // Synchronize GPU, clear MLX references in ANE workspaces & vision caches,
+                    // then release the 2.0 GB Qwen35Language model completely before Memory.clearCache().
+                    Stream.gpu.synchronize()
+                    privateMLPContext?.clearMLXReferences()
+                    visionCacheLock.withLock {
+                        visionFeatureCache.removeAll(keepingCapacity: false)
+                        visionFeatureOrder.removeAll(keepingCapacity: false)
+                    }
+                    visionBufferLock.withLock {
+                        reusableVisionInput = nil
+                        reusableVisionBatchInputs = nil
+                    }
+                    releasedModel = nil
+                    return true
+                }
+            }
+        } catch {
+            return false
+        }
+        if didUnload {
+            Stream.gpu.synchronize()
+            Memory.clearCache()
+            let activeMB = Double(Memory.activeMemory) / (1024 * 1024)
+            let cacheMB = Double(Memory.cacheMemory) / (1024 * 1024)
+            fputs(String(format: "[apple-embedding] unloaded MLX language weights (kept %d precompiled ANE layers; MLX active=%.1f MB, cache=%.1f MB)\n",
+                         privateMLPContext?.precompiledLayerCount ?? 0, activeMB, cacheMB), stderr)
+        }
+        return didUnload
     }
 
     public func embedTextBatch(
@@ -391,19 +619,30 @@ public final class MLXWeMMEngine: EmbeddingEngine, @unchecked Sendable {
                 flatIDs[base + t] = Int32(tok)
             }
         }
+        lifecycleLock.withLock {
+            inFlightRequests += 1
+            lastActivityUptime = ProcessInfo.processInfo.systemUptime
+        }
+        defer {
+            lifecycleLock.withLock {
+                inFlightRequests = max(0, inFlightRequests - 1)
+                lastActivityUptime = ProcessInfo.processInfo.systemUptime
+            }
+        }
         return try pipeline.admission.withPermit(cancellation: cancellation) {
             try pipeline.withStage(.language, cancellation: cancellation) {
+                let activeLanguageModel = try self.ensureLanguageModelLoaded()
                 let runBatch: () throws -> [EmbeddingResult] = {
                     let languageStarted = ContinuousClock.now
                     let inputIDs = MLXArray(flatIDs).reshaped(allTokenIDs.count, maxLen)
                     self.privateMLPContext?.recurrenceAllowed = false
-                    let prepared = try self.languageModel.prepareEmbeddingInputs(
+                    let prepared = try activeLanguageModel.prepareEmbeddingInputs(
                         inputIds: inputIDs,
                         imageFeatures: nil,
                         imageGridTHW: nil,
                         videoGridTHW: nil
                     )
-                    let hidden = self.languageModel.embeddingHiddenStates(
+                    let hidden = activeLanguageModel.embeddingHiddenStates(
                         inputIds: inputIDs,
                         hiddenStates: prepared.embeddings,
                         positionIds: prepared.positionIds,
@@ -444,6 +683,16 @@ public final class MLXWeMMEngine: EmbeddingEngine, @unchecked Sendable {
         messages: [JSONValue], dimension: Int, cancellation: CancellationToken
     ) throws -> EmbeddingResult {
         let totalStarted = ContinuousClock.now
+        lifecycleLock.withLock {
+            inFlightRequests += 1
+            lastActivityUptime = ProcessInfo.processInfo.systemUptime
+        }
+        defer {
+            lifecycleLock.withLock {
+                inFlightRequests = max(0, inFlightRequests - 1)
+                lastActivityUptime = ProcessInfo.processInfo.systemUptime
+            }
+        }
         return try pipeline.admission.withPermit(cancellation: cancellation) {
             let visionWaitStarted = ContinuousClock.now
             var visionWaitMS = 0.0
@@ -454,8 +703,9 @@ public final class MLXWeMMEngine: EmbeddingEngine, @unchecked Sendable {
             let languageWaitStarted = ContinuousClock.now
             return try pipeline.withStage(.language, cancellation: cancellation) {
                 let languageWaitMS = milliseconds(languageWaitStarted.duration(to: .now))
+                let activeLanguageModel = try self.ensureLanguageModelLoaded()
                 let finish = {
-                    try self.embedPrepared(prepared, dimension: dimension, cancellation: cancellation,
+                    try self.embedPrepared(prepared, languageModel: activeLanguageModel, dimension: dimension, cancellation: cancellation,
                         totalStarted: totalStarted, visionWaitMS: visionWaitMS, languageWaitMS: languageWaitMS)
                 }
                 if let privateMLPContext { return try privateMLPContext.withRequest(cancellation, finish) }
@@ -562,7 +812,8 @@ public final class MLXWeMMEngine: EmbeddingEngine, @unchecked Sendable {
             preprocessMS: preprocessMS, visionMS: visionMS)
     }
 
-    private func embedPrepared(_ vision: PreparedVision, dimension: Int, cancellation: CancellationToken,
+    private func embedPrepared(_ vision: PreparedVision, languageModel: Qwen35Language.LanguageModel,
+                               dimension: Int, cancellation: CancellationToken,
                                totalStarted: ContinuousClock.Instant, visionWaitMS: Double,
                                languageWaitMS: Double) throws -> EmbeddingResult {
         try cancellation.check()

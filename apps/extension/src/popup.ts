@@ -39,6 +39,7 @@ const elements = Object.fromEntries(
     "cloud-settings",
     "local-settings",
     "control-plane-url",
+    "idle-unload-enabled",
     "embedding-url",
     "embedding-model",
     "embedding-dimension",
@@ -448,6 +449,7 @@ async function initialize() {
   const config = await message({ type: "GET_CONFIG" });
   setBackendMode(config.backendMode || DIRECT_DEFAULT_CONFIG.backendMode);
   elements["control-plane-url"].value = config.controlPlaneUrl || DIRECT_DEFAULT_CONFIG.controlPlaneUrl;
+  elements["idle-unload-enabled"].checked = config.idleUnloadEnabled !== false;
   elements["embedding-url"].value = config.embeddingBaseUrl || DIRECT_DEFAULT_CONFIG.embeddingBaseUrl;
   elements["embedding-model"].value = config.embeddingModel || DIRECT_DEFAULT_CONFIG.embeddingModel;
   elements["embedding-dimension"].value = config.embeddingModel
@@ -500,6 +502,7 @@ function formConfig() {
   return {
     backendMode,
     controlPlaneUrl,
+    idleUnloadEnabled: Boolean(elements["idle-unload-enabled"].checked),
     embeddingBaseUrl: elements["embedding-url"].value.trim().replace(/\/+$/, ""),
     embeddingModel: elements["embedding-model"].value.trim(),
     embeddingDimension: Number(elements["embedding-dimension"].value),
@@ -896,5 +899,21 @@ elements["history-toggle"].addEventListener("click", () => {
   renderHistory();
 });
 elements["save-settings"].addEventListener("click", () => void saveSettings());
+elements["idle-unload-enabled"].addEventListener("change", () => {
+  const enabled = Boolean(elements["idle-unload-enabled"].checked);
+  void (async () => {
+    elements["settings-status"].textContent = enabled
+      ? "正在开启空闲自动释放内存…"
+      : "正在关闭空闲自动释放（将常驻模型）…";
+    const result = await message({ type: "SET_MEMORY_LIFECYCLE", enabled });
+    if (result?.error) {
+      elements["settings-status"].textContent = `切换失败：${result.error}`;
+      return;
+    }
+    elements["settings-status"].textContent = enabled
+      ? (result.synced ? "已开启空闲自动释放内存（5 分钟）" : "已保存（本地服务连接后自动生效）")
+      : (result.synced ? "已关闭空闲自动释放（模型将常驻内存）" : "已保存（本地服务连接后自动生效）");
+  })();
+});
 elements["reset-memory"].addEventListener("click", () => void resetVideoMemory());
 void initialize().then(() => window.setInterval(() => void refreshProgress(), 5000));

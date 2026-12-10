@@ -125,6 +125,15 @@ button { font: inherit; cursor: pointer; }
 .field input:focus, .field select:focus { border-color: #6860bd; }
 .field input[readonly] { color: #9da3b2; background: #0e1015; }
 .field-hint { margin: 6px 0 0 100px; color: #666d7d; font-size: 9px; line-height: 1.4; }
+.toggle-field { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; padding: 10px 11px; border: 1px solid #2b2e38; border-radius: 10px; background: #101217; cursor: pointer; }
+.toggle-field:hover { border-color: #4d487b; background: #141620; }
+.toggle-copy { display: grid; gap: 3px; }
+.toggle-copy strong { color: #dfe1e8; font-size: 11px; }
+.toggle-copy small { color: #777e8e; font-size: 8.5px; line-height: 1.4; }
+.toggle-switch { position: relative; flex: 0 0 auto; width: 34px; height: 20px; margin: 0; appearance: none; -webkit-appearance: none; border: 1px solid #353946; border-radius: 999px; background: #1d2029; cursor: pointer; transition: background .16s, border-color .16s; }
+.toggle-switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #a8aebc; transition: transform .16s, background .16s; }
+.toggle-switch:checked { border-color: #7569e5; background: #6f62e4; }
+.toggle-switch:checked::after { transform: translateX(14px); background: #fff; }
 .field-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .field-pair .field { grid-template-columns: 1fr; gap: 4px; }
 .save-settings { width: 100%; margin-top: 11px; padding: 9px; border: 1px solid #3b3766; border-radius: 9px; color: #dcd9ff; background: #24203e; }

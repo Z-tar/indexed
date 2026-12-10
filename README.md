@@ -50,7 +50,23 @@ This fork is deeply optimized and stress-tested on **Apple Silicon M3 series** (
 | **视觉编码缓存命中 / Vision Feature Cache Hit** | `323.9 ms` | **`0.1 ms`** (64-bit FNV-1a 内容哈希缓存) | **>3,200× 提速** |
 | **正式 SQLite 体积 / SQLite DB Size (1,588 向量)** | `316 MB` | **`35 MB`** (剥离瞬态帧载荷 + 320px 缩略图) | **压缩 9.0×（-89%）** |
 | **常驻元数据内存 / Resident Metadata RAM** | `301 MB` (全量 JSON 驻留) | **`~0.65 MB`** (缩略图按 Top-K 懒加载) | **压缩 >450×** |
+| **空闲进程内存 / Idle Footprint (v0.16.1)** | `2.1 GB` (常驻 MLX 权重) | **`176.9 MB`（`13 MB` RSS）**，热唤醒 **`0.88 s`** | **释放 91.6%（0 Swap 写入）** |
 | **检索相似度精度校验 / Cosine Fidelity** | `0.3887` | **`0.3887`** (小数点后 4 位完全一致) | **0 精度损失** |
+
+<details>
+<summary><b>v0.16.1 更新日志 / Release Notes (EN / ZH)</b></summary>
+
+#### 中文更新日志 (v0.16.1)
+- **「保 ANE、卸 MLX」空闲自动释放内存（默认开启）**：空闲 5 分钟后自动释放 ~2.0 GB MLX GPU 权重并清空 Metal 缓存（进程总内存 `2.1 GB → 176.9 MB`，`IOAccelerator` 显存 `1.9 GB → 5.5 MB`，`RSS` 仅 `~13 MB`，零 SSD Swap 写入），同时完整保留 24 层已编译 Private ANE 程序句柄，再次唤醒热重载仅需 **`0.88 秒`**。
+- **持久化磁盘暂存队列（`DiskIngestSpool`）**：模型休眠期间收到 `/api/ingest` 片段时先查重（已索引 `< 1 ms` 直接返回不唤醒），未索引片段原子落盘至 `~/.local/share/indexed/spool/`（上限 2 GB）并在 `~2.6 ms` 内立即返回 `queued: true`，后台热重载完成后按 FIFO 自动排空并删除临时文件，录制全程零卡顿、不丢帧。
+- **扩展设置可视化开关与实时控制接口**：Chrome 扩展本地设置页新增「空闲自动释放模型内存」开关（默认开启，即时同步并持久化到 `~/.local/share/indexed/settings.json`）；后端新增 `POST /api/memory-lifecycle`、`POST /api/warmup`、`POST /api/unload`，`/health` 与 `/api/status` 实时上报 `memory_lifecycle` 与 `spool` 状态。
+
+#### English Release Notes (v0.16.1)
+- **Keep-ANE / Unload-MLX Automatic Idle Memory Release (On by Default)**: After 5 minutes idle (`--idle-unload-seconds 300`), releases the ~2.0 GB MLX GPU weights and clears Metal caches (`2.1 GB → 176.9 MB` physical footprint, `1.9 GB → 5.5 MB` `IOAccelerator`, `~13 MB` RSS, zero SSD swap writes) while retaining all 24 precompiled Private ANE layer handles for **`0.88 s` hot reload**.
+- **Persistent Disk Ingest Spool (`DiskIngestSpool`)**: While unloaded, `/api/ingest` skips already-indexed records in `< 1 ms` without waking the model, atomically spools new payloads to `~/.local/share/indexed/spool/` (2 GB cap) returning `queued: true` in `~2.6 ms`, and drains them FIFO in the background once MLX reloads.
+- **Extension Settings Toggle & Live Lifecycle API**: Added a default-on toggle switch in the Chrome extension's Local Settings panel backed by `POST /api/memory-lifecycle` (persisted in `~/.local/share/indexed/settings.json`), plus `POST /api/warmup`, `POST /api/unload`, and live `memory_lifecycle` / `spool` reporting in `/health` and `/api/status`.
+
+</details>
 
 <details>
 <summary><b>v0.16.0 详细更新日志 / Release Notes (EN / ZH)</b></summary>
@@ -87,7 +103,7 @@ This fork is deeply optimized and stress-tested on **Apple Silicon M3 series** (
 
 </details>
 
-📦 **最新预编译插件开箱即用 / Ready-to-use Prebuilt Extension**：前往 [Releases 页面 / Releases Page](https://github.com/Z-tar/indexed/releases) 直接下载打包好的 `indexed-extension-0.16.0.zip` 即可使用。
+📦 **最新预编译插件开箱即用 / Ready-to-use Prebuilt Extension**：前往 [Releases 页面 / Releases Page](https://github.com/Z-tar/indexed/releases) 直接下载打包好的 `indexed-extension-0.16.1.zip` 即可使用。
 
 ---
 

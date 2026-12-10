@@ -46,6 +46,13 @@ public struct PrivateMLPConfiguration: Sendable {
     }
 }
 
+public struct PrecompiledANELayer: @unchecked Sendable {
+    public let program: PrivateANEProgram
+    public let shortProgram: PrivateANEProgram?
+    public let fusedDownOnANE: Bool
+    public let weightDtype: PrivateMLPWeightDtype
+}
+
 /// Request scope plus counters are shared by all substituted layers. The model
 /// remains single-writer; device overlap happens inside a layer, not by running
 /// two complete language models concurrently.
@@ -62,6 +69,9 @@ public final class PrivateMLPContext: @unchecked Sendable {
     // with the next layer's Attention/GDN and ANE evaluation.
     fileprivate var sharedPrograms: [PrivateANEProgram?] = [nil, nil]
     fileprivate var sharedShortPrograms: [PrivateANEProgram?] = [nil, nil]
+    // Retained compiled ANE layer programs across MLX weight unloads so reloading
+    // the 2.0 GB MLX weights takes ~1.5s instead of recompiling 48 ANE programs (~20s).
+    fileprivate var precompiledLayers: [String: PrecompiledANELayer] = [:]
     fileprivate var activeWeightDtype: PrivateMLPWeightDtype = .int8
     private var operationCount = 0
     private var projectionCount = 0
@@ -70,6 +80,27 @@ public final class PrivateMLPContext: @unchecked Sendable {
     private var failures: [String: String] = [:]
     public var operations: Int { counterLock.withLock { operationCount } }
     public var fallbacks: [String: Int] { counterLock.withLock { fallbackCounts } }
+    public var precompiledLayerCount: Int { counterLock.withLock { precompiledLayers.count } }
+
+    fileprivate func precompiledLayer(for layer: String) -> PrecompiledANELayer? {
+        counterLock.withLock { precompiledLayers[layer] }
+    }
+
+    fileprivate func storePrecompiledLayer(_ entry: PrecompiledANELayer, for layer: String) {
+        counterLock.withLock { precompiledLayers[layer] = entry }
+    }
+
+    public func clearMLXReferences() {
+        requestLock.withLock {
+            for prog in sharedPrograms { prog?.clearMLXReferences() }
+            for prog in sharedShortPrograms { prog?.clearMLXReferences() }
+            let entries = counterLock.withLock { Array(precompiledLayers.values) }
+            for entry in entries {
+                entry.program.clearMLXReferences()
+                entry.shortProgram?.clearMLXReferences()
+            }
+        }
+    }
 
     public init() {}
 
@@ -180,72 +211,89 @@ public final class PrivateHybridMLP: Module, UnaryLayer {
         }
         let builtProgram: PrivateANEProgram
         let builtShortProgram: PrivateANEProgram?
-        let resolvedDtype = configuration.weightDtype.resolved
-        context.activeWeightDtype = resolvedDtype
         let slot = surfaceSlot & 1
-        let sharedLong = context.sharedPrograms[slot]
-        let sharedShort = context.sharedShortPrograms[slot]
         var useFusedDown = false
-        switch resolvedDtype {
-        case .int8, .auto:
-            let quantized: PrivateANELinearWeights = try Self.mlxInitLock.withLock {
-                let dense = concatenated([gate, up].map { linear in
-                    dequantized(linear.weight[0..<aneHidden], scales: linear.scales[0..<aneHidden],
-                                biases: linear.biases![0..<aneHidden], groupSize: 64, bits: 8).asType(.float32)
-                }, axis: 0)
-                return try PrivateANELinearWeights(dense: dense.asArray(Float.self),
-                    inputDimension: gate.shape.1, outputDimension: 2 * aneHidden)
-            }
-            builtProgram = try PrivateANEProgram(
-                mil: PrivateANELinearWeights.milSwiGLU(inputDimension: gate.shape.1, aneHidden: aneHidden,
-                                                       sequenceLength: configuration.sequenceLength),
-                weights: quantized.data, scales: quantized.scales,
-                inputElements: [gate.shape.1 * configuration.sequenceLength],
-                outputElements: [aneHidden * configuration.sequenceLength], sharing: sharedLong)
-            if let shortLen = configuration.shortSequenceLength {
-                builtShortProgram = try PrivateANEProgram(
+        if let cached = context.precompiledLayer(for: layer) {
+            // Fast-reload path: reuse precompiled ANE program handles (0 ms compile!)
+            builtProgram = cached.program
+            builtShortProgram = cached.shortProgram
+            useFusedDown = cached.fusedDownOnANE
+            context.activeWeightDtype = cached.weightDtype
+        } else {
+            let resolvedDtype = configuration.weightDtype.resolved
+            context.activeWeightDtype = resolvedDtype
+            let sharedLong = context.sharedPrograms[slot]
+            let sharedShort = context.sharedShortPrograms[slot]
+            switch resolvedDtype {
+            case .int8, .auto:
+                let quantized: PrivateANELinearWeights = try Self.mlxInitLock.withLock {
+                    let dense = concatenated([gate, up].map { linear in
+                        dequantized(linear.weight[0..<aneHidden], scales: linear.scales[0..<aneHidden],
+                                    biases: linear.biases![0..<aneHidden], groupSize: 64, bits: 8).asType(.float32)
+                    }, axis: 0)
+                    return try PrivateANELinearWeights(dense: dense.asArray(Float.self),
+                        inputDimension: gate.shape.1, outputDimension: 2 * aneHidden)
+                }
+                builtProgram = try PrivateANEProgram(
                     mil: PrivateANELinearWeights.milSwiGLU(inputDimension: gate.shape.1, aneHidden: aneHidden,
-                                                           sequenceLength: shortLen),
+                                                           sequenceLength: configuration.sequenceLength),
                     weights: quantized.data, scales: quantized.scales,
-                    inputElements: [gate.shape.1 * shortLen],
-                    outputElements: [aneHidden * shortLen], sharing: sharedShort)
-            } else { builtShortProgram = nil }
-        case .fp16:
-            // 3-in-1 Fused on-chip ANE MLP (gate+up -> SwiGLU -> down_ane) using single-blob 2-chunk weights!
-            // Intermediate [aneHidden, S] stays 100% in ANE SRAM; output shrinks 2.25x to [inputDimension, S].
-            let aneWeightCols = aneHidden / 4
-            let aneGroupCols = aneHidden / 64
-            let (gateUpBytes, downFP16): ([Int8], [Float16]) = Self.mlxInitLock.withLock {
-                let denseGU = concatenated([gate, up].map { linear in
-                    dequantized(linear.weight[0..<aneHidden], scales: linear.scales[0..<aneHidden],
-                                biases: linear.biases![0..<aneHidden], groupSize: 64, bits: 8).asType(.float16)
-                }, axis: 0)
-                let packedGU = denseGU.asArray(Float16.self)
-                let guBytes = packedGU.withUnsafeBytes { Array($0.assumingMemoryBound(to: Int8.self)) }
-                let denseDown = dequantized(
-                    down.weight[0..., 0..<aneWeightCols],
-                    scales: down.scales[0..., 0..<aneGroupCols],
-                    biases: down.biases![0..., 0..<aneGroupCols],
-                    groupSize: 64, bits: 8
-                ).asType(.float16)
-                let packedDown = denseDown.asArray(Float16.self)
-                return (guBytes, packedDown)
-            }
-            useFusedDown = true
-            builtProgram = try PrivateANEProgram(
-                mil: PrivateANELinearWeights.milFP16SwiGLUDown(inputDimension: gate.shape.1, aneHidden: aneHidden,
-                                                               sequenceLength: configuration.sequenceLength),
-                weights: gateUpBytes, scales: downFP16,
-                inputElements: [gate.shape.1 * configuration.sequenceLength],
-                outputElements: [gate.shape.1 * configuration.sequenceLength], sharing: sharedLong)
-            if let shortLen = configuration.shortSequenceLength {
-                builtShortProgram = try PrivateANEProgram(
+                    inputElements: [gate.shape.1 * configuration.sequenceLength],
+                    outputElements: [aneHidden * configuration.sequenceLength], sharing: sharedLong)
+                if let shortLen = configuration.shortSequenceLength {
+                    builtShortProgram = try PrivateANEProgram(
+                        mil: PrivateANELinearWeights.milSwiGLU(inputDimension: gate.shape.1, aneHidden: aneHidden,
+                                                               sequenceLength: shortLen),
+                        weights: quantized.data, scales: quantized.scales,
+                        inputElements: [gate.shape.1 * shortLen],
+                        outputElements: [aneHidden * shortLen], sharing: sharedShort)
+                } else { builtShortProgram = nil }
+            case .fp16:
+                // 3-in-1 Fused on-chip ANE MLP (gate+up -> SwiGLU -> down_ane) using single-blob 2-chunk weights!
+                // Intermediate [aneHidden, S] stays 100% in ANE SRAM; output shrinks 2.25x to [inputDimension, S].
+                let aneWeightCols = aneHidden / 4
+                let aneGroupCols = aneHidden / 64
+                let (gateUpBytes, downFP16): ([Int8], [Float16]) = Self.mlxInitLock.withLock {
+                    let denseGU = concatenated([gate, up].map { linear in
+                        dequantized(linear.weight[0..<aneHidden], scales: linear.scales[0..<aneHidden],
+                                    biases: linear.biases![0..<aneHidden], groupSize: 64, bits: 8).asType(.float16)
+                    }, axis: 0)
+                    let packedGU = denseGU.asArray(Float16.self)
+                    let guBytes = packedGU.withUnsafeBytes { Array($0.assumingMemoryBound(to: Int8.self)) }
+                    let denseDown = dequantized(
+                        down.weight[0..., 0..<aneWeightCols],
+                        scales: down.scales[0..., 0..<aneGroupCols],
+                        biases: down.biases![0..., 0..<aneGroupCols],
+                        groupSize: 64, bits: 8
+                    ).asType(.float16)
+                    let packedDown = denseDown.asArray(Float16.self)
+                    return (guBytes, packedDown)
+                }
+                useFusedDown = true
+                builtProgram = try PrivateANEProgram(
                     mil: PrivateANELinearWeights.milFP16SwiGLUDown(inputDimension: gate.shape.1, aneHidden: aneHidden,
-                                                                   sequenceLength: shortLen),
+                                                                   sequenceLength: configuration.sequenceLength),
                     weights: gateUpBytes, scales: downFP16,
-                    inputElements: [gate.shape.1 * shortLen],
-                    outputElements: [gate.shape.1 * shortLen], sharing: sharedShort)
-            } else { builtShortProgram = nil }
+                    inputElements: [gate.shape.1 * configuration.sequenceLength],
+                    outputElements: [gate.shape.1 * configuration.sequenceLength], sharing: sharedLong)
+                if let shortLen = configuration.shortSequenceLength {
+                    builtShortProgram = try PrivateANEProgram(
+                        mil: PrivateANELinearWeights.milFP16SwiGLUDown(inputDimension: gate.shape.1, aneHidden: aneHidden,
+                                                                       sequenceLength: shortLen),
+                        weights: gateUpBytes, scales: downFP16,
+                        inputElements: [gate.shape.1 * shortLen],
+                        outputElements: [gate.shape.1 * shortLen], sharing: sharedShort)
+                } else { builtShortProgram = nil }
+            }
+            context.storePrecompiledLayer(
+                PrecompiledANELayer(
+                    program: builtProgram,
+                    shortProgram: builtShortProgram,
+                    fusedDownOnANE: useFusedDown,
+                    weightDtype: resolvedDtype
+                ),
+                for: layer
+            )
         }
         self.program = builtProgram
         if context.sharedPrograms[slot] == nil { context.sharedPrograms[slot] = builtProgram }
@@ -436,6 +484,16 @@ public final class PrivateHybridMLP: Module, UnaryLayer {
         let countToPatch = min(configuration.maxLayers, modules.count)
         var replacements: [(String, Module)?] = Array(repeating: nil, count: modules.count)
 
+        // Fast path when all ANE programs are already precompiled (e.g. MLX reload after idle unload)
+        if context.precompiledLayerCount >= countToPatch {
+            for index in 0..<countToPatch {
+                let (name, module) = modules[index]
+                replacements[index] = (name, try autoreleasepool {
+                    try PrivateHybridMLP(original: module, configuration: configuration,
+                                         context: context, layer: name, surfaceSlot: index & 1)
+                })
+            }
+        } else {
         // Build layers 0 and 1 first so both even/odd ping-pong IOSurface workspaces are initialized.
         for seedIdx in 0..<min(2, countToPatch) {
             let (nameSeed, moduleSeed) = modules[seedIdx]
@@ -492,6 +550,7 @@ public final class PrivateHybridMLP: Module, UnaryLayer {
             for index in 2..<countToPatch {
                 replacements[index] = state.results[index]
             }
+        }
         }
 
         for index in countToPatch..<modules.count {

@@ -89,6 +89,13 @@
             <input id="control-plane-url" type="text" inputmode="url" placeholder="例如 127.0.0.1" />
           </label>
           <p class="field-hint">可只填 IP；未填端口时使用 18767</p>
+          <label class="toggle-field">
+            <span class="toggle-copy">
+              <strong>空闲自动释放模型内存</strong>
+              <small>空闲 5 分钟后自动释放 ~2 GB 权重，保留 ANE 预编译（0.9 秒热唤醒，记录自动暂存）</small>
+            </span>
+            <input id="idle-unload-enabled" class="toggle-switch" type="checkbox" checked />
+          </label>
         </div>
 
         <div id="cloud-settings">

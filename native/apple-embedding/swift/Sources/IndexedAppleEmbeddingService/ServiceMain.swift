@@ -23,6 +23,7 @@ private func usage() -> Never {
             [--language-compute gpu]
             [--max-queued-requests 16] [--auth-token TOKEN]
             [--pipeline-depth 1|2]
+            [--idle-unload-seconds SECONDS] [--spool-dir PATH]
             [--skip-warmup] [--development-deterministic-engine]
 
         """,
@@ -153,7 +154,47 @@ private enum ServiceMain {
             fputs("[apple-embedding] WARNING: failed to open vector store at \(vectorStorePath): \(error)\n", stderr)
             vectorStore = nil
         }
-        let router = try ServiceRouter(engine: engine, configuration: configuration, vectorStore: vectorStore)
+        let isDeterministicDev = arguments.contains("--development-deterministic-engine")
+        let settingsFileURL: URL? = isDeterministicDev
+            ? nil
+            : URL(fileURLWithPath: NSString(string: "~/.local/share/indexed/settings.json").expandingTildeInPath)
+        let idleUnloadSeconds: Double = {
+            if let explicit = argument("--idle-unload-seconds", in: arguments)
+                ?? ProcessInfo.processInfo.environment["INDEXED_IDLE_UNLOAD_SECONDS"],
+               let parsed = Double(explicit) {
+                return max(0, parsed)
+            }
+            if isDeterministicDev { return 0 }
+            if let settingsFileURL,
+               let data = try? Data(contentsOf: settingsFileURL),
+               let obj = try? JSONDecoder().decode(JSONValue.self, from: data).objectValue {
+                if case .bool(let enabled) = obj["idleUnloadEnabled"] {
+                    if !enabled { return 0 }
+                    return max(30, obj["idleUnloadSeconds"]?.numberValue ?? 300)
+                }
+            }
+            return 300
+        }()
+        let spoolDirectory: URL? = {
+            if let explicit = argument("--spool-dir", in: arguments)
+                ?? ProcessInfo.processInfo.environment["INDEXED_SPOOL_DIR"],
+               !explicit.isEmpty {
+                return URL(fileURLWithPath: NSString(string: explicit).expandingTildeInPath, isDirectory: true)
+            }
+            if !isDeterministicDev {
+                let defaultPath = NSString(string: "~/.local/share/indexed/spool").expandingTildeInPath
+                return URL(fileURLWithPath: defaultPath, isDirectory: true)
+            }
+            return nil
+        }()
+        let router = try ServiceRouter(
+            engine: engine,
+            configuration: configuration,
+            vectorStore: vectorStore,
+            spoolDirectory: spoolDirectory,
+            idleUnloadSeconds: idleUnloadSeconds,
+            settingsFileURL: settingsFileURL
+        )
         let server = LoopbackHTTPServer(router: router, configuration: configuration)
         try server.start()
 

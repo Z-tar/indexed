@@ -123,6 +123,16 @@ public final class PrivateANEProgram: @unchecked Sendable {
         lock.withLock { workspace.drainPending() }
     }
 
+    /// Release any cached MLXArray or CPU staging arrays while keeping the
+    /// compiled ANE program handle and IOSurfaces intact for instant reload.
+    func clearMLXReferences() {
+        lock.withLock {
+            workspace.drainPending()
+            workspace.outputArray = nil
+            workspace.outputs.removeAll(keepingCapacity: false)
+        }
+    }
+
     /// Consume ANE's single output directly on the language owner's GPU. The
     /// returned activation must own its storage; evaluating it here completes
     /// every surface read before a later layer can reuse the shared workspace.

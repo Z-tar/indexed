@@ -155,10 +155,47 @@ public struct EngineMetadata: Sendable {
     }
 }
 
+public struct EngineMemoryLifecycleStatus: Sendable {
+    public let mlxLoaded: Bool
+    public let anePrecompiledLayers: Int
+    public let idleUnloadSeconds: Double
+    public let unloadCount: Int
+    public let reloadCount: Int
+    public let lastReloadSeconds: Double
+    public let mlxActiveBytes: Int
+    public let mlxCacheBytes: Int
+
+    public init(
+        mlxLoaded: Bool,
+        anePrecompiledLayers: Int,
+        idleUnloadSeconds: Double,
+        unloadCount: Int,
+        reloadCount: Int,
+        lastReloadSeconds: Double,
+        mlxActiveBytes: Int,
+        mlxCacheBytes: Int
+    ) {
+        self.mlxLoaded = mlxLoaded
+        self.anePrecompiledLayers = anePrecompiledLayers
+        self.idleUnloadSeconds = idleUnloadSeconds
+        self.unloadCount = unloadCount
+        self.reloadCount = reloadCount
+        self.lastReloadSeconds = lastReloadSeconds
+        self.mlxActiveBytes = mlxActiveBytes
+        self.mlxCacheBytes = mlxCacheBytes
+    }
+}
+
 public protocol EmbeddingEngine: AnyObject, Sendable {
     var metadata: EngineMetadata { get }
     /// Engines opting into concurrency must serialize their shared stage state.
     var maxConcurrentRequests: Int { get }
+    var isReadyForImmediateInference: Bool { get }
+    var memoryLifecycleStatus: EngineMemoryLifecycleStatus? { get }
+    func warmupAsync()
+    @discardableResult
+    func unloadIdleWeights(force: Bool) -> Bool
+    func configureIdleUnload(seconds: Double, canUnload: @escaping @Sendable () -> Bool)
     func embed(messages: [JSONValue], dimension: Int, cancellation: CancellationToken) throws
         -> EmbeddingResult
     func embedTextBatch(messagesList: [[JSONValue]], dimension: Int, cancellation: CancellationToken) throws
@@ -167,6 +204,12 @@ public protocol EmbeddingEngine: AnyObject, Sendable {
 
 public extension EmbeddingEngine {
     var maxConcurrentRequests: Int { 1 }
+    var isReadyForImmediateInference: Bool { true }
+    var memoryLifecycleStatus: EngineMemoryLifecycleStatus? { nil }
+    func warmupAsync() {}
+    @discardableResult
+    func unloadIdleWeights(force: Bool) -> Bool { false }
+    func configureIdleUnload(seconds: Double, canUnload: @escaping @Sendable () -> Bool) {}
     func embedTextBatch(messagesList: [[JSONValue]], dimension: Int, cancellation: CancellationToken) throws
         -> [EmbeddingResult] {
         try messagesList.map { try embed(messages: $0, dimension: dimension, cancellation: cancellation) }
